@@ -61,14 +61,20 @@ export class SupplementalMarketProvider {
   async fetchHistory(instrument: RealInstrumentRecord, range: ChartRange, signal?: AbortSignal): Promise<ProviderCandle[]> {
     const code = tencentCode(instrument);
     // 港股接口对 qfq 参数返回 day，不能假定已复权；未经核验的能力不伪装为支持。
-    if (instrument.market !== "CN" || !code || (range !== "DAY" && range !== "MONTH")) throw new Error("备用源暂不支持该市场/周期的同口径历史");
+    if (instrument.market !== "CN" || !code || (range !== "DAY" && range !== "MONTH" && range !== "YEAR")) {
+      throw new Error("备用源暂不支持该市场/周期的同口径历史");
+    }
+    // 腾讯直接请求 year 可能返回未复权的单日记录；仅从明确的 qfqmonth 产生前复权年线。
     const period = range === "DAY" ? "day" : "month";
-    const payload = JSON.parse(await this.request(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},${period},,,${range === "DAY" ? 160 : 60},qfq`, "tencent-history", signal));
+    const limit = range === "DAY" ? 160 : range === "YEAR" ? 120 : 60;
+    const payload = JSON.parse(await this.request(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},${period},,,${limit},qfq`, "tencent-history", signal));
     const data = payload?.data?.[code];
     const rows: unknown = data?.[`qfq${period}`];
     if (!Array.isArray(rows) || !rows.length) throw new Error("备用源未返回明确的前复权历史");
-    const updatedAt = this.clock().toISOString();
-    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(this.clock());
+    const seenAt = this.clock();
+    const updatedAt = seenAt.toISOString();
+    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(seenAt);
+    if (range === "YEAR") return aggregateAdjustedYears(instrument.id, rows, today, updatedAt);
     const candles: ProviderCandle[] = [];
     for (const raw of rows) {
       if (!Array.isArray(raw) || !/^\d{4}-\d{2}-\d{2}$/.test(String(raw[0]))) throw new Error("备用历史日期格式无效");
@@ -112,6 +118,79 @@ export class SupplementalMarketProvider {
   }
 }
 
+interface MonthlyPoint {
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+  volume: number;
+}
+
+function strictHistoryNumber(value: unknown): number {
+  return typeof value === "number" || typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+}
+
+function aggregateAdjustedYears(
+  instrumentId: string,
+  rows: unknown[],
+  today: string,
+  updatedAt: string,
+): ProviderCandle[] {
+  const currentYear = today.slice(0, 4);
+  const years = new Map<string, Map<number, MonthlyPoint>>();
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6 || typeof row[0] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row[0])) {
+      throw new Error("备用年线的月数据日期格式无效");
+    }
+    const date = row[0];
+    const parsed = new Date(`${date}T00:00:00.000Z`);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date || date > today) {
+      throw new Error("备用年线的月数据日期无效");
+    }
+    const [open, close, high, low, volume] = row.slice(1, 6).map(strictHistoryNumber) as [number, number, number, number, number];
+    if (!validPrices(open, close, high, low) || !Number.isFinite(volume) || volume < 0) {
+      throw new Error("备用年线的月数据包含无效价格或成交量");
+    }
+    const year = date.slice(0, 4);
+    const month = Number(date.slice(5, 7));
+    const yearMonths = years.get(year) ?? new Map<number, MonthlyPoint>();
+    if (yearMonths.has(month)) throw new Error("备用年线的月数据含重复月份");
+    yearMonths.set(month, { open, close, high, low, volume });
+    years.set(year, yearMonths);
+  }
+
+  const result: ProviderCandle[] = [];
+  for (const [year, months] of [...years.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const monthlyRows = [...months.entries()].sort(([a], [b]) => a - b);
+    const partial = year === currentYear;
+    // 历史年份必须覆盖 1–12 月。若来源只有本年数据（例如新股），
+    // 可显示从首个已知月起的连续片段，但不宣称覆盖了全年或年初。
+    const startMonth = partial && years.size === 1 ? monthlyRows[0]![0] : 1;
+    if ((!partial && monthlyRows.length !== 12) ||
+        monthlyRows.some(([month], index) => month !== startMonth + index)) {
+      continue;
+    }
+    const points = monthlyRows.map(([, point]) => point);
+    const volume = points.reduce((sum, point) => sum + point.volume, 0);
+    if (!Number.isFinite(volume)) throw new Error("备用年线的成交量合计无效");
+    result.push({
+      instrumentId,
+      interval: "YEAR",
+      time: `${year}-01-01T00:00:00.000Z`,
+      open: points[0]!.open,
+      close: points.at(-1)!.close,
+      high: Math.max(...points.map(point => point.high)),
+      low: Math.min(...points.map(point => point.low)),
+      volume,
+      source: "REAL_TENCENT_HISTORY",
+      isPartial: partial,
+      updatedAt,
+    });
+  }
+  if (!result.length) throw new Error("备用年线缺少可聚合的连续月数据");
+  return result;
+}
+
 export function tencentCode(i: RealInstrumentRecord): string | null {
   if (i.market === "CN" && /^\d{6}$/.test(i.symbol)) {
     if (i.exchangeCode === "1") return `sh${i.symbol}`;
@@ -131,16 +210,31 @@ function validPrices(open: number, close: number, high: number, low: number) {
   return [open, close, high, low].every(x => Number.isFinite(x) && x > 0) && high >= Math.max(open, close) && low <= Math.min(open, close);
 }
 function timestamp(raw: string, zone: string, now: Date): string | null {
-  const digits = raw.replace(/\D/g, ""); if (!/^\d{14}$/.test(digits)) return null;
-  const [y, m, d, h, min, sec] = [digits.slice(0, 4), digits.slice(4, 6), digits.slice(6, 8), digits.slice(8, 10), digits.slice(10, 12), digits.slice(12, 14)].map(Number);
-  const target = Date.UTC(y!, m! - 1, d, h, min, sec); let instant = target;
-  const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-  for (let n = 0; n < 2; n++) {
+  const value = raw.trim();
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value) ??
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number) as [number, number, number, number, number, number];
+  const target = Date.UTC(year, month - 1, day, hour, minute, second);
+  // Date.UTC rolls invalid dates and times forward; require exact wall time.
+  const wall = new Date(target);
+  if (wall.getUTCFullYear() !== year || wall.getUTCMonth() !== month - 1 ||
+      wall.getUTCDate() !== day || wall.getUTCHours() !== hour ||
+      wall.getUTCMinutes() !== minute || wall.getUTCSeconds() !== second) return null;
+
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  const wallAt = (instant: number) => {
     const p = Object.fromEntries(formatter.formatToParts(new Date(instant)).map(x => [x.type, x.value]));
-    instant += target - Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
-  }
-  // 周末/休市保留原始交易时间，未来时间或超过两周的停更数据不当作补齐。
-  return instant > now.getTime() + 120000 || now.getTime() - instant > 14 * 86400000 ? null : new Date(instant).toISOString();
+    return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
+  };
+  let instant = target;
+  for (let n = 0; n < 2; n++) instant += target - wallAt(instant);
+  // Reject nonexistent local times (e.g. the spring DST gap) and future quote times.
+  return wallAt(instant) !== target || instant > now.getTime() || now.getTime() - instant > 14 * 86_400_000
+    ? null : new Date(instant).toISOString();
 }
 function quote(i: RealInstrumentRecord, raw: number[], volume: number, amount: number, time: string | null, now: Date, provider: "TENCENT" | "SINA"): RealQuoteRecord | null {
   const [current, previous, open, high, low] = raw;
@@ -150,7 +244,7 @@ function quote(i: RealInstrumentRecord, raw: number[], volume: number, amount: n
     currentPrice: current! * factor, previousClose: previous! * factor, openPrice: open! * factor, highPrice: high! * factor, lowPrice: low! * factor,
     volume, amount, changeAmount: (current! - previous!) * factor, changePercent: (current! / previous! - 1) * 100,
     rawCurrentPrice: current!, rawPreviousClose: previous!, rawOpenPrice: open!, rawHighPrice: high!, rawLowPrice: low!,
-    updatedAt: time, receivedAt: now.toISOString(), dataProvider: provider };
+    updatedAt: time, sourceTimestampKnown: true, receivedAt: now.toISOString(), dataProvider: provider };
 }
 export function parseTencentQuote(i: RealInstrumentRecord, row: string[] | undefined, now: Date): RealQuoteRecord | null {
   if (!row || row.length < 38) return null;

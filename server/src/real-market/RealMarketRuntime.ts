@@ -12,11 +12,20 @@ import {
   EastmoneyProvider,
   REAL_MARKETS,
 } from "./EastmoneyProvider.js";
+import {
+  RealMarketSweepPages,
+  sweepFailureReason,
+  type RealMarketSweepDiagnostic,
+  type SweepFailureReason,
+} from "./RealMarketSweepDiagnostics.js";
 import { RealMarketRepository } from "./RealMarketRepository.js";
 import type { SupplementalMarketProvider } from "./SupplementalMarketProvider.js";
+import { isMarketTradingTime } from "./tradingHours.js";
 import type {
   ProviderPage,
   ProviderPageDescriptor,
+  RealInstrumentRecord,
+  RealQuoteRecord,
 } from "./types.js";
 
 type RealMarketRuntimeConfig = typeof REAL_MARKET_CONFIG;
@@ -91,6 +100,7 @@ export class RealMarketRuntime {
     private readonly clock: () => Date = () => new Date(),
     private readonly runtimeSettingsSource?: RuntimeSettingsSource,
     private readonly supplemental?: Pick<SupplementalMarketProvider, "fetchQuotes" | "fetchHistory" | "fetchOrderBook">,
+    private readonly reportSweep?: (diagnostic: RealMarketSweepDiagnostic) => void,
   ) {
     this.#effectiveSettings = {
       concurrency: this.config.concurrency,
@@ -275,21 +285,57 @@ export class RealMarketRuntime {
         this.#abortController.signal,
       );
       if (!candles.length) throw new Error("主源未返回有效历史");
-      await this.repository.upsertCandles(candles);
-      return { fetched: candles.length > 0, error: null };
+      if (range === "MONTH" || range === "YEAR") {
+        await this.repository.replacePeriodHistory(candles, range);
+        if (instrument.market === "CN" && this.supplemental && !this.#stopped) {
+          const latestQuote = this.repository.getQuote(instrumentId);
+          const quoteTime = latestQuote?.sourceTimestampKnown === false ? undefined : latestQuote?.updatedAt;
+          const quoteDate = quoteTime ? new Date(quoteTime) : undefined;
+          const latestQuoteDate = quoteDate && Number.isFinite(quoteDate.getTime())
+            ? CN_DATE_FORMAT.format(quoteDate) : undefined;
+          const retained = await this.repository.listCandles(instrumentId, range, range === "YEAR" ? 20 : 60);
+          if (hasPeriodCoverageGap(retained, range, latestQuoteDate)) {
+            try {
+              const alternate = await this.supplemental.fetchHistory(instrument, range, this.#abortController.signal);
+              const written = await this.repository.replacePeriodHistory(alternate, range);
+              if (written > 0) {
+                this.#gapFill.histories++;
+                this.#gapFill.lastSuccessAt = this.clock().toISOString();
+              }
+              if (hasPeriodCoverageGap([...retained, ...alternate], range, latestQuoteDate)) {
+                return { fetched: true, error: null, fallbackError: "仍缺少部分周期的同口径数据" };
+              }
+            } catch (fallback) {
+              return { fetched: true, error: null, fallbackError: publicFallbackHistoryError(fallback) };
+            }
+          }
+        }
+      } else {
+        await this.repository.upsertCandles(candles);
+      }
+      return { fetched: true, error: null };
     } catch (error) {
+      let fallbackError: string | undefined;
       if (this.supplemental && !this.#stopped) {
         try {
           const candles = await this.supplemental.fetchHistory(instrument, range, this.#abortController.signal);
           if (!candles.length) throw new Error("备用历史为空");
-          await this.repository.replaceHistoryWindow(candles);
+          if (range === "MONTH" || range === "YEAR") {
+            const written = await this.repository.replacePeriodHistory(candles, range);
+            if (written === 0) {
+              return { fetched: false, error: errorMessage(error), fallbackError: "未找到可补齐的周期" };
+            }
+          } else {
+            await this.repository.replaceHistoryWindow(candles);
+          }
           this.#gapFill.histories++; this.#gapFill.lastSuccessAt = this.clock().toISOString();
           return { fetched: true, error: null };
-        } catch { /* 备用源仍失败时保留原有历史，不补造行情。 */ }
+        } catch (fallback) {
+          fallbackError = publicFallbackHistoryError(fallback);
+        }
       }
-      const message = errorMessage(error);
-      this.#lastError = message;
-      return { fetched: false, error: message };
+      // History availability is per instrument/range, not the full quote sweep status.
+      return { fetched: false, error: errorMessage(error), fallbackError };
     }
   }
 
@@ -347,8 +393,23 @@ export class RealMarketRuntime {
     while (!this.#stopped) {
       const settings = this.#refreshEffectiveSettings();
       const started = Date.now();
-      await this.#runSweep().catch((error: unknown) => {
-        this.#lastError = errorMessage(error);
+      await this.#runSweep().catch(() => {
+        const sweepId = this.#activeSweepId;
+        const startedAt = this.#activeSweepStartedAt;
+        this.#activeSweepId = null;
+        this.#activeSweepStartedAt = null;
+        if (!this.#stopped) {
+          this.#lastError = "全量行情同步异常（SWEEP_ERROR）";
+          if (sweepId) this.#publishSweepDiagnostic({
+            event: "real_market_sweep",
+            provider: "EASTMONEY_WEBGUEST",
+            sweepId,
+            startedAt,
+            completedAt: this.clock().toISOString(),
+            outcome: "error",
+            errorCode: "SWEEP_ERROR",
+          });
+        }
       });
       const remaining = settings.fullSweepTargetMs - (Date.now() - started);
       if (!this.#stopped) {
@@ -367,7 +428,25 @@ export class RealMarketRuntime {
     this.#activeSweepId = sweepId;
     this.#activeSweepStartedAt = startedAt.toISOString();
     this.#lastError = null;
+    const diagnostics = new RealMarketSweepPages(this.repository.getPageStates(), this.config.pageSize);
     const progress = new Map<StockMarket, MarketProgress>();
+    // A usable page can still be incomplete. Only a consistent primary
+    // membership scan can treat unseen instruments as no longer listed.
+    const membership = new Map<StockMarket, { total: number; consistent: boolean; ids: Set<string> }>();
+    const observeMembership = (page: ProviderPage) => {
+      let coverage = membership.get(page.market);
+      if (!coverage) {
+        coverage = { total: page.providerTotal, consistent: page.page === 1, ids: new Set() };
+        membership.set(page.market, coverage);
+      }
+      if (coverage.total !== page.providerTotal || page.items.length !== expectedPageRows(page)) {
+        coverage.consistent = false;
+      }
+      for (const { instrument } of page.items) {
+        if (coverage.ids.has(instrument.id)) coverage.consistent = false;
+        coverage.ids.add(instrument.id);
+      }
+    };
     for (const market of REAL_MARKETS) {
       progress.set(market, emptyProgress());
     }
@@ -386,9 +465,11 @@ export class RealMarketRuntime {
           { market, page: 1 },
           sweepId,
         );
+        diagnostics.record({ market, page: 1 }, result.failures, result.page !== null);
         const marketProgress = progress.get(market) ?? emptyProgress();
 
         if (result.page) {
+          observeMembership(result.page);
           marketProgress.providerTotal = result.page.providerTotal;
           marketProgress.totalPages = Math.max(
             1,
@@ -457,9 +538,11 @@ export class RealMarketRuntime {
       );
 
       for (const { descriptor, result } of results) {
+        diagnostics.record(descriptor, result.failures, result.page !== null);
         const marketProgress =
           progress.get(descriptor.market) ?? emptyProgress();
         if (result.page) {
+          observeMembership(result.page);
           marketProgress.completedPages += 1;
           marketProgress.instrumentRows += result.page.items.length;
           marketProgress.providerTotal = Math.max(
@@ -490,9 +573,12 @@ export class RealMarketRuntime {
     const successfulMarkets = new Set(
       REAL_MARKETS.filter((market) => {
         const value = progress.get(market) ?? emptyProgress();
+        const coverage = membership.get(market);
         return (
           value.failedPages === 0 &&
-          value.completedPages === value.totalPages
+          value.completedPages === value.totalPages &&
+          coverage?.consistent === true &&
+          coverage.ids.size === coverage.total
         );
       }),
     );
@@ -518,17 +604,47 @@ export class RealMarketRuntime {
       failedPages > 0
         ? `本轮有 ${failedPages}/${totalPages} 个全市场分片失败，已保留最后成功快照`
         : null;
+    if (!this.#stopped) this.#publishSweepDiagnostic({
+      event: "real_market_sweep",
+      provider: "EASTMONEY_WEBGUEST",
+      sweepId,
+      startedAt: startedAt.toISOString(),
+      completedAt: completedAt.toISOString(),
+      outcome: failedPages > 0 ? "degraded" : "completed",
+      durationMs,
+      totalPages,
+      completedPages,
+      failedPages,
+      retriedPages: diagnostics.retriedPages,
+      recoveredPages: diagnostics.recoveredPages,
+      failedPageSamples: diagnostics.failedPageSamples,
+      recoveredPageSamples: diagnostics.recoveredPageSamples,
+      markets: REAL_MARKETS.map(market => {
+        const { totalPages, completedPages, failedPages, lastSuccessAt } = progress.get(market) ?? emptyProgress();
+        return { market, totalPages, completedPages, failedPages, lastSuccessAt, membershipComplete: successfulMarkets.has(market) };
+      }),
+    });
+  }
+
+  #publishSweepDiagnostic(diagnostic: RealMarketSweepDiagnostic): void {
+    try {
+      this.reportSweep?.(diagnostic);
+    } catch {
+      // A logging failure must not change synchronization or persisted snapshots.
+    }
   }
 
   async #fetchFullPage(
     descriptor: ProviderPageDescriptor,
     sweepId: string,
-  ): Promise<{ page: ProviderPage | null; error: string | null }> {
-    const requestedAt = this.clock().toISOString();
+  ): Promise<{ page: ProviderPage | null; failures: SweepFailureReason[] }> {
     let lastError = "未知错误";
+    const failures: SweepFailureReason[] = [];
     for (let attempt = 1; attempt <= 3 && !this.#stopped; attempt += 1) {
+      let stage: SweepFailureReason["stage"] = "fetch";
       try {
         const page = await this.#fetchRawPage(descriptor);
+        stage = "write";
         const hotIds = this.#hotIdsForPage(descriptor);
         await this.#enqueuePageWrite(async () => {
           await this.repository.upsertProviderPage(
@@ -538,10 +654,11 @@ export class RealMarketRuntime {
           );
           this.#emitPage(page);
         });
-        await this.#repairQuoteGaps(descriptor, requestedAt, page);
-        return { page, error: null };
+        await this.#repairQuoteGaps(descriptor, page);
+        return { page, failures };
       } catch (error) {
         lastError = errorMessage(error);
+        failures.push(sweepFailureReason(error, stage));
         if (attempt < 3) {
           await abortableDelay(
             attempt * 250,
@@ -558,8 +675,8 @@ export class RealMarketRuntime {
       lastError,
       this.clock().toISOString(),
     );
-    await this.#repairQuoteGaps(descriptor, requestedAt);
-    return { page: null, error: lastError };
+    await this.#repairQuoteGaps(descriptor);
+    return { page: null, failures };
   }
 
   async #refreshHotPages(): Promise<void> {
@@ -632,7 +749,6 @@ export class RealMarketRuntime {
               return;
             }
 
-            const requestedAt = this.clock().toISOString();
             try {
               const page = await this.#fetchRawPage(descriptor);
               await this.#enqueuePageWrite(async () => {
@@ -643,7 +759,7 @@ export class RealMarketRuntime {
                 );
                 this.#emitPage(page);
               });
-              await this.#repairQuoteGaps(descriptor, requestedAt, page, instrumentIds);
+              await this.#repairQuoteGaps(descriptor, page, instrumentIds);
             } catch (error) {
               await this.repository.recordPageFailure(
                 descriptor.market,
@@ -652,7 +768,7 @@ export class RealMarketRuntime {
                 errorMessage(error),
                 this.clock().toISOString(),
               );
-              await this.#repairQuoteGaps(descriptor, requestedAt, undefined, instrumentIds);
+              await this.#repairQuoteGaps(descriptor, undefined, instrumentIds);
             }
           }),
         );
@@ -675,35 +791,85 @@ export class RealMarketRuntime {
     return operation;
   }
 
-  async #repairQuoteGaps(descriptor: ProviderPageDescriptor, requestedAt: string, primary?: ProviderPage, onlyIds?: ReadonlySet<string>) {
+  async #repairQuoteGaps(
+    descriptor: ProviderPageDescriptor,
+    primary?: ProviderPage,
+    onlyIds?: ReadonlySet<string>,
+  ): Promise<void> {
     if (!this.supplemental || this.#stopped) return;
-    const candidates = primary ? primary.items.filter(item => !item.quote).map(item => item.instrument)
-      : this.repository.listInstrumentsForPage(descriptor.market, descriptor.page);
-    if (primary && primary.items.length < Math.min(primary.pageSize, Math.max(0, primary.providerTotal - (primary.page - 1) * primary.pageSize))) {
-      const present = new Set(primary.items.map(item => item.instrument.id));
-      candidates.push(...this.repository.listInstrumentsForPage(descriptor.market, descriptor.page).filter(i => !present.has(i.id)));
+    const startedAt = this.clock();
+    const isActive = isMarketTradingTime(descriptor.market, startedAt);
+    const maxAgeMs = this.#quoteSourceAgeLimit(isActive);
+    const candidates = new Map<string, RealInstrumentRecord>();
+    const add = (instrument: RealInstrumentRecord) => {
+      if (!onlyIds || onlyIds.has(instrument.id)) candidates.set(instrument.id, instrument);
+    };
+    if (primary) {
+      for (const { instrument, quote } of primary.items) {
+        // Valid-but-stale rows only expand fallback for active-session hot IDs.
+        // The actual freshness gate below uses the committed repository state.
+        if (!quote || (onlyIds && isActive)) add(instrument);
+      }
+      if (primary.items.length < expectedPageRows(primary)) {
+        const present = new Set(primary.items.map(({ instrument }) => instrument.id));
+        for (const instrument of this.repository.listInstrumentsForPage(descriptor.market, descriptor.page)) {
+          if (!present.has(instrument.id)) add(instrument);
+        }
+      }
+    } else {
+      for (const instrument of this.repository.listInstrumentsForPage(descriptor.market, descriptor.page)) add(instrument);
     }
-    const missing = candidates.filter(i => (!onlyIds || onlyIds.has(i.id)) &&
-      (!this.repository.getQuote(i.id) || this.repository.getQuote(i.id)!.receivedAt < requestedAt));
-    if (!missing.length) return;
+    const requested = new Map([...candidates].filter(([id, instrument]) =>
+      !isFreshQuote(this.repository.getQuote(id), instrument, startedAt.getTime(), maxAgeMs)));
+    if (!requested.size) return;
+
     try {
-      const quotes = await this.supplemental.fetchQuotes(missing, this.#abortController.signal);
+      const quotes = await this.supplemental.fetchQuotes([...requested.values()], this.#abortController.signal);
       if (this.#stopped) return;
       await this.#enqueuePageWrite(async () => {
-        // 网络等待期间主源可能已恢复：提交前再次核对，成功数据绝不被补缺覆盖。
-        const requested = new Map(missing.map(i => [i.id, i]));
-        const items = quotes.flatMap(quote => {
-          const instrument = requested.get(quote.instrumentId); const current = this.repository.getQuote(quote.instrumentId);
-          if (!instrument || current && (current.receivedAt >= requestedAt || current.updatedAt > quote.updatedAt)) return [];
-          return [{ instrument, quote }];
-        });
-        if (!items.length) return;
-        const page: ProviderPage = { ...descriptor, pageSize: this.config.pageSize, providerTotal: 0, durationMs: 0, receivedAt: this.clock().toISOString(), items };
+        if (this.#stopped) return;
+        const now = this.clock();
+        const time = now.getTime();
+        const currentMaxAgeMs = this.#quoteSourceAgeLimit(isMarketTradingTime(descriptor.market, now));
+        const selected = new Map<string, { instrument: RealInstrumentRecord; quote: RealQuoteRecord }>();
+        for (const quote of quotes) {
+          const instrument = requested.get(quote.instrumentId);
+          if (!instrument || (quote.dataProvider !== "TENCENT" && quote.dataProvider !== "SINA") ||
+              !isFreshQuote(quote, instrument, time, currentMaxAgeMs)) continue;
+          const sourceTime = canonicalQuoteTime(quote.updatedAt);
+          const receivedTime = canonicalQuoteTime(quote.receivedAt);
+          if (sourceTime === null || receivedTime === null || receivedTime < sourceTime || receivedTime > time) continue;
+
+          // Another page may commit during the supplemental call. Never replace
+          // any fresh quote, or commit data no newer than the current source time.
+          const current = this.repository.getQuote(instrument.id);
+          if (isFreshQuote(current, instrument, time, currentMaxAgeMs)) continue;
+          if (current && current.sourceTimestampKnown !== false) {
+            const currentTime = canonicalQuoteTime(current.updatedAt);
+            if (currentTime === null || sourceTime <= currentTime) continue;
+          }
+          const previous = selected.get(instrument.id);
+          if (!previous || quote.updatedAt > previous.quote.updatedAt) selected.set(instrument.id, { instrument, quote });
+        }
+        if (!selected.size) return;
+        const page: ProviderPage = {
+          ...descriptor,
+          pageSize: this.config.pageSize,
+          providerTotal: 0,
+          durationMs: 0,
+          receivedAt: now.toISOString(),
+          items: [...selected.values()],
+        };
         await this.repository.upsertProviderPage(page, null, onlyIds ?? this.#hotIdsForPage(descriptor), true);
-        this.#gapFill.quotes += items.length; this.#gapFill.lastSuccessAt = page.receivedAt;
+        this.#gapFill.quotes += page.items.length;
+        this.#gapFill.lastSuccessAt = page.receivedAt;
         this.#emitPage(page);
       });
     } catch { /* 分片失败状态由主流程保留，备用失败不清空最后成功行情。 */ }
+  }
+
+  #quoteSourceAgeLimit(isActive: boolean): number {
+    return isActive ? this.config.quoteMaximumReceiveAgeMs : this.config.quoteMaximumReceiveAgeOffHoursMs;
   }
 
   #scheduleHotRefresh(delayMs: number): void {
@@ -823,16 +989,18 @@ export class RealMarketRuntime {
   }
 
   #emitPage(page: ProviderPage): void {
+    if (!this.#listeners.size) return;
     const quotes: Quote[] = [];
     const emittedInstrumentIds = new Set<string>();
-    for (const { quote } of page.items) {
-      if (
-        !quote ||
-        emittedInstrumentIds.has(quote.instrumentId)
-      ) {
-        continue;
-      }
-      emittedInstrumentIds.add(quote.instrumentId);
+    for (const { quote: incoming } of page.items) {
+      if (!incoming || emittedInstrumentIds.has(incoming.instrumentId)) continue;
+      emittedInstrumentIds.add(incoming.instrumentId);
+      // An older page can finish after a supplemental quote or a newer sweep.
+      // Only publish the committed row, and skip updates the repository rejected.
+      const quote = this.repository.getQuote(incoming.instrumentId);
+      if (!quote || quote.updatedAt !== incoming.updatedAt || quote.receivedAt !== incoming.receivedAt ||
+          quote.sourceTimestampKnown !== incoming.sourceTimestampKnown ||
+          (quote.dataProvider ?? "EASTMONEY") !== (incoming.dataProvider ?? "EASTMONEY")) continue;
       quotes.push({
         dataProvider: quote.dataProvider ?? "EASTMONEY",
         instrumentId: quote.instrumentId,
@@ -848,6 +1016,7 @@ export class RealMarketRuntime {
         changeAmount: quote.changeAmount,
         changePercent: quote.changePercent,
         updatedAt: quote.updatedAt,
+        sourceTimestampKnown: quote.sourceTimestampKnown,
         receivedAt: quote.receivedAt,
       });
     }
@@ -860,14 +1029,79 @@ export class RealMarketRuntime {
   }
 }
 
+const CN_DATE_FORMAT = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+function hasPeriodCoverageGap(
+  candles: ReadonlyArray<{ time: string }>,
+  range: "MONTH" | "YEAR",
+  latestQuoteDate?: string,
+): boolean {
+  function period(time: string): number {
+    const date = new Date(time);
+    const year = date.getUTCFullYear();
+    return range === "YEAR" ? year : year * 12 + date.getUTCMonth();
+  }
+  const observed = new Set(candles.map(candle => period(candle.time)).filter(Number.isInteger));
+  if (!observed.size) return true;
+  const earliest = Math.min(...observed);
+  const quotePeriod = latestQuoteDate ? period(latestQuoteDate) : earliest;
+  const latest = Math.max(...observed, quotePeriod);
+  const limit = range === "YEAR" ? 20 : 60;
+  // Do not presume an IPO or incomplete source traded before the oldest known candle.
+  for (let key = Math.max(earliest, latest - limit + 1); key <= latest; key += 1) {
+    if (!observed.has(key)) return true;
+  }
+  return false;
+}
+
 export interface HistoryResult {
   fetched: boolean;
   error: string | null;
+  fallbackError?: string;
+}
+
+function publicFallbackHistoryError(error: unknown): string {
+  const message = errorMessage(error);
+  if (/暂不支持/.test(message)) return "不支持此市场或周期";
+  if (/冷却中/.test(message)) return "暂时冷却中";
+  const status = message.match(/备用接口 HTTP ([1-5]\d{2})\b/)?.[1];
+  if (status) return `HTTP ${status}`;
+  if (error instanceof Error && error.name === "TimeoutError") return "请求超时";
+  if (/前复权|覆盖|月份|完整|有效|历史为空|空响应/.test(message)) return "没有可验证的同口径数据";
+  return "请求或数据校验失败";
 }
 
 export interface OrderBookResult {
   snapshot: OrderBookSnapshot | null;
   error: string | null;
+}
+
+function canonicalQuoteTime(value: string): number | null {
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : null;
+}
+
+function isFreshQuote(
+  quote: RealQuoteRecord | undefined,
+  instrument: RealInstrumentRecord,
+  nowMs: number,
+  maxAgeMs: number,
+): boolean {
+  if (!quote || quote.sourceTimestampKnown === false || quote.instrumentId !== instrument.id || quote.symbol !== instrument.symbol ||
+      quote.market !== instrument.market || quote.quoteCurrency !== instrument.quoteCurrency) return false;
+  const sourceTime = canonicalQuoteTime(quote.updatedAt);
+  if (sourceTime === null || sourceTime > nowMs || nowMs - sourceTime > maxAgeMs) return false;
+  return validSnapshotPrices(quote.openPrice, quote.currentPrice, quote.highPrice, quote.lowPrice, quote.previousClose) &&
+    validSnapshotPrices(quote.rawOpenPrice, quote.rawCurrentPrice, quote.rawHighPrice, quote.rawLowPrice, quote.rawPreviousClose) &&
+    [quote.volume, quote.amount].every(value => Number.isFinite(value) && value >= 0) &&
+    [quote.changeAmount, quote.changePercent].every(Number.isFinite);
+}
+
+function validSnapshotPrices(open: number, current: number, high: number, low: number, previousClose: number): boolean {
+  return [open, current, high, low, previousClose].every(value => Number.isFinite(value) && value > 0) &&
+    high >= Math.max(open, current) && low <= Math.min(open, current);
 }
 
 function emptyProgress(): MarketProgress {
@@ -879,6 +1113,10 @@ function emptyProgress(): MarketProgress {
     instrumentRows: 0,
     lastSuccessAt: null,
   };
+}
+
+function expectedPageRows(page: ProviderPage): number {
+  return Math.min(page.pageSize, Math.max(0, page.providerTotal - (page.page - 1) * page.pageSize));
 }
 
 function descriptorKey(descriptor: ProviderPageDescriptor): string {

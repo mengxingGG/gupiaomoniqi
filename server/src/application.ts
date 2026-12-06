@@ -440,6 +440,7 @@ export async function createApplication(
     clock,
   );
   let loadController: SystemLoadController | null = null;
+  let realMarketLogger: FastifyInstance["log"] | undefined;
   const realRuntime = new RealMarketRuntime(
     realRepository,
     realProvider,
@@ -465,6 +466,13 @@ export async function createApplication(
         fullSweepTargetMs: realRuntimeConfig.fullSweepTargetMs,
       },
     new SupplementalMarketProvider({ fetchImplementation: options.realFetchImplementation, requestTimeoutMs: realRuntimeConfig.requestTimeoutMs, clock }),
+    (diagnostic) => {
+      if (diagnostic.outcome === "completed") {
+        realMarketLogger?.info(diagnostic, "real market full sweep");
+      } else {
+        realMarketLogger?.warn(diagnostic, "real market full sweep");
+      }
+    },
   );
   startupLog("initializing real runtime");
   await realRuntime.initialize();
@@ -678,6 +686,7 @@ export async function createApplication(
   const app = Fastify({
     logger: options.logger ?? false,
   });
+  realMarketLogger = app.log;
   if (options.rootConfigWatchEnabled ?? true) {
     rootConfigWatcher = startRootConfigWatcher({
       path: rootConfigPath,
@@ -1298,7 +1307,12 @@ export async function createApplication(
         });
       }
       realRuntime.touchInstrument(request.params.instrumentId, "DETAIL");
-      return { data: item };
+      const marketCap = item.instrument.market === "CN"
+        ? await realRepository.getMarketCap(item.instrument.id)
+        : undefined;
+      return {
+        data: marketCap ? { ...item, instrument: { ...item.instrument, marketCap } } : item,
+      };
     }
 
     const instrument = repository.getInstrumentById(

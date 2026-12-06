@@ -1,6 +1,6 @@
 {
   "name": "gupiaomoniqi",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -40,6 +40,7 @@
     "typecheck": "tsc -p shared/tsconfig.json && tsc -p server/tsconfig.json && tsc -b web/tsconfig.json",
     "test": "vitest run --config server/vitest.config.ts",
     "test:watch": "vitest --config server/vitest.config.ts",
+    "test:web": "vitest run --config web/vite.config.ts",
     "start": "node server/dist/index.js"
   },
   "engines": {

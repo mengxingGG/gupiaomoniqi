@@ -1,5 +1,7 @@
 package com.mengxinggg.gupiaomoniqi.ui
 
+import com.mengxinggg.gupiaomoniqi.model.MarketCapitalization
+
 enum class AppScreen {
     MAIN,
     DETAIL,
@@ -98,6 +100,9 @@ data class StockUi(
     val tradable: Boolean,
     val updatedAt: String,
     val dataProvider: String? = null,
+    val receivedAt: String? = null,
+    val sourceTimestampKnown: Boolean? = null,
+    val marketCap: MarketCapitalization? = null,
 )
 
 data class IndustryCountUi(
@@ -113,6 +118,7 @@ data class CandleUi(
     val close: Double,
     val volume: Double,
     val averagePrice: Double? = null,
+    val isPartial: Boolean = false,
 )
 
 data class OrderBookLevelUi(

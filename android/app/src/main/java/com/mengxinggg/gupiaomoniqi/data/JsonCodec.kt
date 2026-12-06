@@ -15,6 +15,8 @@ import com.mengxinggg.gupiaomoniqi.model.Instrument
 import com.mengxinggg.gupiaomoniqi.model.InstrumentType
 import com.mengxinggg.gupiaomoniqi.model.IndustryCount
 import com.mengxinggg.gupiaomoniqi.model.Market
+import com.mengxinggg.gupiaomoniqi.model.MarketCapValue
+import com.mengxinggg.gupiaomoniqi.model.MarketCapitalization
 import com.mengxinggg.gupiaomoniqi.model.MarketItem
 import com.mengxinggg.gupiaomoniqi.model.MarketMode
 import com.mengxinggg.gupiaomoniqi.model.LimitOrder
@@ -120,7 +122,26 @@ object JsonCodec {
         isTradable = json.getBoolean("isTradable"),
         lotSize = json.getInt("lotSize"),
         settlementCycle = json.enum("settlementCycle"),
+        marketCap = json.optJSONObject("marketCap")?.let(::marketCap),
     )
+
+    private fun marketCap(json: JSONObject): MarketCapitalization? {
+        val total = json.optJSONObject("total")?.let(::marketCapValue)
+        val circulating = json.optJSONObject("circulating")?.let(::marketCapValue)
+        if (total == null && circulating == null) return null
+        return MarketCapitalization(total, circulating)
+    }
+
+    private fun marketCapValue(json: JSONObject): MarketCapValue? {
+        val amount = (json.opt("amount") as? Number)?.toDouble()
+            ?.takeIf { it.isFinite() && it > 0 } ?: return null
+        val currency = json.opt("currency") as? String ?: return null
+        val provider = json.opt("provider") as? String ?: return null
+        val observedAt = (json.opt("observedAt") as? String)?.takeIf { it.isNotBlank() } ?: return null
+        if (currency != "CNY" || provider != "EASTMONEY") return null
+        val sourceUpdatedAt = (json.opt("sourceUpdatedAt") as? String)?.takeIf { it.isNotBlank() }
+        return MarketCapValue(amount, currency, provider, sourceUpdatedAt, observedAt)
+    }
 
     fun quote(json: JSONObject): Quote = Quote(
         instrumentId = json.getString("instrumentId"),
@@ -138,6 +159,7 @@ object JsonCodec {
         updatedAt = json.getString("updatedAt"),
         receivedAt = json.nullableString("receivedAt"),
         dataProvider = json.nullableString("dataProvider"),
+        sourceTimestampKnown = json.opt("sourceTimestampKnown") as? Boolean,
     )
 
     fun marketItem(json: JSONObject): MarketItem = MarketItem(

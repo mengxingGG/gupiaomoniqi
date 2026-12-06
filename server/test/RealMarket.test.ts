@@ -10,6 +10,7 @@ import { migrateRealDatabase } from "../src/real-market/db/migrations.js";
 import { RealMarketRepository } from "../src/real-market/RealMarketRepository.js";
 import { RealTradingService } from "../src/real-market/RealTradingService.js";
 import { RealMarketRuntime } from "../src/real-market/RealMarketRuntime.js";
+import type { RealMarketSweepDiagnostic } from "../src/real-market/RealMarketSweepDiagnostics.js";
 import type {
   ProviderInstrumentSnapshot,
   ProviderPage,
@@ -168,7 +169,7 @@ describe("real market database migrations", () => {
     const versions = await client.query<{ version: number }>(
       `SELECT version FROM schema_migrations ORDER BY version`,
     );
-    expect(versions.rows.map(({ version }) => version)).toEqual([1, 2, 3, 4, 5]);
+    expect(versions.rows.map(({ version }) => version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
 });
 
@@ -792,6 +793,66 @@ describe("真实行情完整模块", () => {
     ).toBe(100);
   });
 
+  it("成功返回的短页或重复标的不能令已被备用源补到的股票下架", async () => {
+    const { repository } = await createRealRepository();
+    const time = new Date("2026-12-04T16:00:00.000Z"); // 11:00 New York
+    const omitted = "real-us-105-dell";
+    const make = (symbol: string, page: number) => {
+      const item = snapshotWithChange(`real-us-105-${symbol.toLowerCase()}`, symbol, 1, 0);
+      item.instrument.sourcePage = page;
+      item.instrument.sourceUpdatedAt = time.toISOString();
+      item.quote!.updatedAt = item.quote!.receivedAt = time.toISOString();
+      return item;
+    };
+    const config = {
+      enabled: true, pageSize: 2, concurrency: 2, fullSweepTargetMs: 10_000,
+      hotRefreshIntervalMs: 10_000, hotPagesPerRound: 2, requestTimeoutMs: 1_000,
+      quoteMaximumReceiveAgeMs: 120_000,
+    };
+    const run = async (kind: "full" | "short" | "duplicate" | "shrunken") => {
+      const fetchQuotes = vi.fn(async (items: ProviderInstrumentSnapshot["instrument"][]) => items.map(instrument => ({
+        ...make(instrument.symbol, instrument.sourcePage).quote!, dataProvider: "TENCENT" as const,
+      })));
+      const fetchPage = async (market: ProviderPage["market"], page: number): Promise<ProviderPage> => ({
+        market, page, pageSize: 2, receivedAt: time.toISOString(), durationMs: 5,
+        providerTotal: market !== "US" ? 0 : kind === "shrunken" ? 3 : 4,
+        items: market !== "US" ? [] : page === 1 ? [make("AAPL", 1), make("MSFT", 1)] : [
+          make("NVDA", 2),
+          ...(kind === "full" ? [make("DELL", 2)] : kind === "duplicate" ? [make("MSFT", 2)] : []),
+        ],
+      });
+      const reports: RealMarketSweepDiagnostic[] = [];
+      const runtime = new RealMarketRuntime(
+        repository, { fetchPage } as unknown as EastmoneyProvider, config, undefined, () => time,
+        undefined, { fetchQuotes, fetchHistory: vi.fn(), fetchOrderBook: vi.fn() }, event => reports.push(event),
+      );
+      await runtime.initialize();
+      runtime.start();
+      try {
+        await vi.waitFor(() => expect(reports).toHaveLength(1));
+        const report = reports[0];
+        expect(report).toMatchObject({ outcome: "completed", failedPages: 0, markets: expect.arrayContaining([
+          expect.objectContaining({ market: "US", completedPages: 2, membershipComplete: kind === "full" || kind === "shrunken" }),
+        ]) });
+        return fetchQuotes;
+      } finally {
+        runtime.stop();
+        await runtime.waitForStop();
+      }
+    };
+    await run("full");
+    expect(repository.getInstrumentById(omitted)?.isActive).toBe(true);
+    time.setTime(time.getTime() + 600_000);
+    const fallback = await run("short");
+    expect(fallback).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ id: omitted })], expect.any(AbortSignal));
+    expect(repository.getQuote(omitted)).toMatchObject({ dataProvider: "TENCENT", updatedAt: time.toISOString() });
+    expect(repository.getInstrumentById(omitted)?.isActive).toBe(true);
+    await run("duplicate");
+    expect(repository.getInstrumentById(omitted)?.isActive).toBe(true);
+    await run("shrunken");
+    expect(repository.getInstrumentById(omitted)).toBeUndefined();
+  });
+
   it("同步器读取各市场 total 后遍历全部分页而不是固定 1200 只", async () => {
     const { repository } = await createRealRepository();
     const totals = { CN: 5, HK: 3, US: 1, UK: 4 } as const;
@@ -993,7 +1054,7 @@ describe("真实行情完整模块", () => {
       };
     });
     const minuteCandles = Array.from({ length: 600 }, (_, index) => {
-      const date = new Date(Date.UTC(2026, 6, 29, 0, index));
+      const date = new Date(Date.UTC(2026, 6, 29, 4, index));
       return {
         instrumentId: instrument.id,
         interval: "MINUTE" as const,
@@ -1030,6 +1091,152 @@ describe("真实行情完整模块", () => {
     expect(year?.candles).toHaveLength(20);
     expect(intraday?.candles).toHaveLength(390);
     expect(intraday?.candles.at(-1)?.averagePrice).toBeDefined();
+  });
+
+  it("分时仅返回同一市场交易日，供应商历史不被行情快照覆盖", async () => {
+    const { repository } = await createRealRepository();
+    const page = providerPage("2026-12-05T00:10:00.000Z");
+    const instrumentId = page.items[0]!.instrument.id;
+    await repository.upsertProviderPage(page, null, new Set([instrumentId]));
+    const candle = (time: string, close: number) => ({
+      instrumentId, interval: "MINUTE" as const, time,
+      open: close, high: close, low: close, close, volume: 77,
+      isPartial: false, source: "REAL_PROVIDER_HISTORY" as const, updatedAt: page.receivedAt,
+    });
+    await repository.upsertCandles([
+      candle("2026-12-04T02:00:00.000Z", 90), // 美东 12 月 3 日
+      candle("2026-12-04T20:59:00.000Z", 101),
+      candle("2026-12-05T00:09:00.000Z", 102), // UTC 已跨日，美东仍是 12 月 4 日
+      candle("2026-12-05T00:10:00.000Z", 103),
+    ]);
+    // 新报价同一根，不能把已存入的分钟历史改成快照或把两份量相加。
+    await repository.upsertProviderPage(providerPage("2026-12-05T00:10:30.000Z"), null, new Set([instrumentId]));
+    await repository.upsertProviderPage(providerPage("2026-12-05T00:11:00.000Z"), null, new Set([instrumentId]));
+    const service = new RealMarketDetailService(repository, {
+      touchInstrument: vi.fn(),
+      ensureHistory: vi.fn(async () => ({ fetched: false, error: null })),
+    } as unknown as RealMarketRuntime);
+
+    const result = await service.getChart(instrumentId, "INTRADAY");
+    expect(result?.candles.map(c => c.close)).toEqual([101, 102, 103]);
+    expect(result?.candles.at(-1)).toMatchObject({ volume: 77, source: "REAL_PROVIDER_HISTORY" });
+    expect(result?.coverageStart).toEqual("2026-12-04T20:59:00.000Z");
+  });
+
+  it("非空东财年线仍补缺，备用只补缺年，且不删除之前已存的其它年份", async () => {
+    const { repository } = await createRealRepository();
+    const now = "2026-12-04T07:00:00.000Z";
+    const page = providerPage(now);
+    const entry = page.items[0]!;
+    page.market = "CN";
+    Object.assign(entry.instrument, {
+      id: "real-cn-1-600900", providerSecId: "1.600900", exchangeCode: "1",
+      market: "CN", symbol: "600900", name: "长江电力", settlementCycle: "T1",
+      quoteCurrency: "CNY", sourceCurrency: "CNY",
+    });
+    Object.assign(entry.quote!, { instrumentId: entry.instrument.id, market: "CN", symbol: "600900", quoteCurrency: "CNY" });
+    await repository.upsertProviderPage(page, null);
+    const id = entry.instrument.id;
+    const endOfYearLabel = (year: number) => `${year}-12-01T00:00:00.000Z`;
+    const candle = (year: number, price: number, fallback = false) => ({
+      instrumentId: id, interval: "YEAR" as const, time: fallback ? `${year}-01-01T00:00:00.000Z` : endOfYearLabel(year),
+      open: price, high: price, low: price, close: price, volume: 22,
+      source: fallback ? "REAL_TENCENT_HISTORY" as const : "REAL_PROVIDER_HISTORY" as const,
+      updatedAt: now, isPartial: year === 2026,
+    });
+    await repository.upsertCandles([candle(2022, 22), candle(2023, 13)]);
+    const primary = {
+      fetchHistory: vi.fn(async () => [candle(2023, 23), candle(2025, 25)]),
+    } as unknown as EastmoneyProvider;
+    const fallback = {
+      fetchHistory: vi.fn(async () => [candle(2022, 122, true), candle(2023, 123, true),
+        candle(2024, 24, true), candle(2026, 26, true)]),
+      fetchQuotes: vi.fn(async () => []),
+      fetchOrderBook: vi.fn(async () => { throw new Error("not called"); }),
+    };
+    const runtime = new RealMarketRuntime(repository, primary, {
+      enabled: true, pageSize: 100, concurrency: 2, fullSweepTargetMs: 10_000,
+      hotRefreshIntervalMs: 1_000, hotPagesPerRound: 2, requestTimeoutMs: 2_000,
+      quoteMaximumReceiveAgeMs: 120_000,
+    }, undefined, undefined, undefined, fallback);
+    const result = await new RealMarketDetailService(repository, runtime).getChart(id, "YEAR");
+    expect(fallback.fetchHistory).toHaveBeenCalledOnce();
+    expect(result?.candles.map(c => c.close)).toEqual([22, 23, 24, 25, 26]);
+    expect(result?.candles.filter(c => c.source === "REAL_TENCENT_HISTORY").map(c => c.close)).toEqual([24, 26]);
+    expect(result?.candles.at(-1)?.isPartial).toBe(true);
+    expect(result?.notice).toContain("东财已有年份优先");
+
+    await repository.replacePeriodHistory([candle(2024, 124)], "YEAR");
+    expect((await repository.listCandles(id, "YEAR", 20)).map(c => c.close)).toEqual([22, 23, 124, 25, 26]);
+  });
+
+  it("新股月线只有两个月也可读取，现价缺失不阻断历史，且同月不重复", async () => {
+    const { repository } = await createRealRepository();
+    const now = "2026-07-29T12:00:00.000Z";
+    const page = providerPage(now);
+    const entry = page.items[0]!;
+    entry.quote = null;
+    await repository.upsertProviderPage(page, null);
+    const instrumentId = entry.instrument.id;
+    const make = (time: string, close: number, backup = false) => ({
+      instrumentId, interval: "MONTH" as const, time,
+      open: close, close, high: close, low: close, volume: 10,
+      source: backup ? "REAL_TENCENT_HISTORY" as const : "REAL_PROVIDER_HISTORY" as const,
+      updatedAt: now, isPartial: time.startsWith("2026-07"),
+    });
+    await repository.upsertCandles([
+      make("2026-06-18T00:00:00.000Z", 20),
+      make("2026-07-01T00:00:00.000Z", 30),
+      make("2026-07-20T00:00:00.000Z", 90, true),
+    ]);
+    expect(await repository.replacePeriodHistory([make("2026-07-01T00:00:00.000Z", 99, true)], "MONTH")).toBe(0);
+    const service = new RealMarketDetailService(repository, {
+      touchInstrument: vi.fn(),
+      ensureHistory: vi.fn(async () => ({ fetched: true, error: null })),
+    } as unknown as RealMarketRuntime);
+    const result = await service.getChart(instrumentId, "MONTH");
+    expect(result?.candles.map(candle => candle.close)).toEqual([20, 30]);
+    expect(result?.candles.at(-1)?.isPartial).toBe(true);
+    expect(result?.referencePrice).toBeUndefined();
+    expect(result?.coverageStart).toBe("2026-06-18T00:00:00.000Z");
+
+    await repository.replacePeriodHistory([make("2026-07-01T00:00:00.000Z", 31)], "MONTH");
+    expect((await repository.listCandles(instrumentId, "MONTH", 60)).map(c => c.close)).toEqual([20, 31]);
+  });
+
+  it("年 K 两路刷新失败时保留已存数据，并分别提示主源和备用源", async () => {
+    const { repository } = await createRealRepository();
+    const time = "2026-12-04T07:00:00.000Z";
+    const page = providerPage(time);
+    const instrument = page.items[0]!.instrument;
+    await repository.upsertProviderPage(page, null);
+    await repository.upsertCandles([{
+      instrumentId: instrument.id, interval: "YEAR", time: "2025-01-01T00:00:00.000Z",
+      open: 10, high: 14, low: 9, close: 13, volume: 22,
+      source: "REAL_PROVIDER_HISTORY", isPartial: false, updatedAt: time,
+    }]);
+    const primary = { fetchHistory: vi.fn(async () => { throw new Error("东方财富年 K 无数据"); }) } as unknown as EastmoneyProvider;
+    const fallback = {
+      fetchHistory: vi.fn(async () => { throw new Error("备用接口 HTTP 429 ?token=DO_NOT_EXPOSE"); }),
+      fetchQuotes: vi.fn(async () => []),
+      fetchOrderBook: vi.fn(async () => { throw new Error("not called"); }),
+    };
+    const runtime = new RealMarketRuntime(repository, primary, {
+      enabled: true, pageSize: 100, concurrency: 2, fullSweepTargetMs: 10_000,
+      hotRefreshIntervalMs: 1_000, hotPagesPerRound: 2, requestTimeoutMs: 2_000,
+      quoteMaximumReceiveAgeMs: 120_000,
+    }, undefined, undefined, undefined, fallback);
+    const service = new RealMarketDetailService(repository, runtime);
+
+    const first = await service.getChart(instrument.id, "YEAR");
+    const repeated = await service.getChart(instrument.id, "YEAR");
+    expect(first?.candles).toHaveLength(1);
+    expect(first?.notice).toContain("当前展示上次保留的数据");
+    expect(first?.notice).toContain("备用行情：HTTP 429");
+    expect(first?.notice).not.toContain("DO_NOT_EXPOSE");
+    expect(repeated?.notice).toBe(first?.notice);
+    expect(fallback.fetchHistory).toHaveBeenCalledExactlyOnceWith(instrument, "YEAR", expect.any(AbortSignal));
+    expect(runtime.getStatus().lastError).toBeNull();
   });
 
   it("真实盘口接口失败时明确返回不可用提示而不是假盘口", async () => {
@@ -1081,6 +1288,9 @@ describe("真实行情完整模块", () => {
     expect(chart?.notice).not.toContain("Traceback");
     expect(chart?.notice).not.toContain("apport");
     expect(chart?.notice?.length ?? 0).toBeLessThan(220);
+    const cached = await service.getChart(instrument.id, "INTRADAY");
+    expect(cached?.notice).toBe(chart?.notice);
+
   });
 
   it("同一身份拥有两个隔离账本，真实价交易、签到和礼包码均幂等", async () => {

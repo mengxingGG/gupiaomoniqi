@@ -1,13 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   EastmoneyProvider,
+  EastmoneyProviderError,
 } from "../src/real-market/EastmoneyProvider.js";
 import { RealMarketRepository } from "../src/real-market/RealMarketRepository.js";
 import { RealMarketRuntime } from "../src/real-market/RealMarketRuntime.js";
+import {
+  RealMarketSweepPages,
+  sweepFailureReason,
+  type RealMarketSweepDiagnostic,
+} from "../src/real-market/RealMarketSweepDiagnostics.js";
 import type {
   ProviderInstrumentSnapshot,
   ProviderPage,
   ProviderPageDescriptor,
+  ProviderPageState,
+  RealQuoteRecord,
 } from "../src/real-market/types.js";
 
 const runtimeConfig = {
@@ -22,6 +30,153 @@ const runtimeConfig = {
 };
 
 describe("真实行情运行时公平调度", () => {
+  it("按一轮报告失败、重试恢复和上一轮失败恢复，不输出未经筛选的错误正文", async () => {
+    const priorSuccess = "2026-12-04T00:00:00.000Z";
+    const pageStates: ProviderPageState[] = [2, 3].map(page => ({
+      market: "US", page, pageSize: 2, providerTotal: 6, rowCount: 2,
+      lastSweepId: null, lastDurationMs: null, lastAttemptAt: null,
+      lastSuccessAt: priorSuccess, consecutiveFailures: 2,
+      lastError: "unstable provider token=prior-secret",
+    }));
+    const recordPageFailure = vi.fn();
+    const repository = fakeRepository({
+      pageStates,
+      recordPageFailure,
+    });
+    const provider = fakeProvider(async (market, page) => {
+      if (market === "US" && page === 2) {
+        throw new EastmoneyProviderError("secret cookie=never-log", "HTTP_ERROR", { httpStatus: 429 });
+      }
+      if (market === "CN" && page === 1 && cnAttempts++ === 0) {
+        throw new Error("secret source URL", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+      }
+      return providerPage(market, page, market === "US" ? 6 : 1);
+    });
+    let cnAttempts = 0;
+    let report!: (event: RealMarketSweepDiagnostic) => void;
+    const observed = new Promise<RealMarketSweepDiagnostic>(resolve => { report = resolve; });
+    const log = vi.fn(report);
+    const runtime = new RealMarketRuntime(
+      repository, provider, runtimeConfig, undefined, undefined, undefined, undefined, log,
+    );
+
+    await runtime.initialize();
+    runtime.start();
+    try {
+      const event = await observed;
+      expect(log).toHaveBeenCalledOnce();
+      expect(event).toMatchObject({
+        event: "real_market_sweep", outcome: "degraded", totalPages: 6,
+        completedPages: 5, failedPages: 1, retriedPages: 2, recoveredPages: 2,
+        failedPageSamples: [{
+          market: "US", page: 2, attempts: 3, lastSuccessAt: priorSuccess,
+          previousConsecutiveFailures: 2,
+          failures: Array.from({ length: 3 }, () => ({ stage: "fetch", code: "HTTP_ERROR", httpStatus: 429 })),
+        }],
+        recoveredPageSamples: expect.arrayContaining([
+          { market: "CN", page: 1, attempts: 2, lastSuccessAt: null, previousConsecutiveFailures: 0,
+            failures: [{ stage: "fetch", code: "TIMEOUT" }] },
+          { market: "US", page: 3, attempts: 1, lastSuccessAt: priorSuccess, previousConsecutiveFailures: 2, failures: [] },
+        ]),
+        markets: expect.arrayContaining([expect.objectContaining({ market: "US", totalPages: 3, completedPages: 2, failedPages: 1 })]),
+      });
+      expect(JSON.stringify(event)).not.toMatch(/secret|cookie|token/);
+      expect(recordPageFailure).toHaveBeenCalledOnce();
+      expect(runtime.getStatus().state).toBe("DEGRADED");
+    } finally {
+      runtime.stop();
+      await runtime.waitForStop();
+    }
+  });
+
+  it("截断分片日志样本，保留全量计数", () => {
+    const pages = new RealMarketSweepPages([], 2);
+    const failure = sweepFailureReason(new Error("do not expose"), "write");
+    for (let page = 1; page <= 40; page += 1) {
+      pages.record({ market: "US", page }, [failure, failure], false);
+      pages.record({ market: "UK", page }, [failure], true);
+    }
+    expect(pages.failedPageSamples).toHaveLength(24);
+    expect(pages.recoveredPageSamples).toHaveLength(24);
+    expect(pages.retriedPages).toBe(80);
+    expect(pages.recoveredPages).toBe(40);
+    expect(failure).toEqual({ stage: "write", code: "PAGE_WRITE_ERROR" });
+  });
+
+  it("整轮存储异常不会令状态永久显示同步中", async () => {
+    const repository = fakeRepository({ startSweep: () => { throw new Error("private DB details"); } });
+    const provider = fakeProvider(async (market, page) => providerPage(market, page, 1));
+    let report!: (event: RealMarketSweepDiagnostic) => void;
+    const observed = new Promise<RealMarketSweepDiagnostic>(resolve => { report = resolve; });
+    const runtime = new RealMarketRuntime(
+      repository, provider, runtimeConfig, undefined, undefined, undefined, undefined, report,
+    );
+    await runtime.initialize();
+    runtime.start();
+    try {
+      await expect(observed).resolves.toMatchObject({ outcome: "error", errorCode: "SWEEP_ERROR" });
+      expect(runtime.getStatus()).toMatchObject({
+        state: "DEGRADED", activeSweepId: null, activeSweepStartedAt: null,
+        lastError: "全量行情同步异常（SWEEP_ERROR）",
+      });
+    } finally {
+      runtime.stop();
+      await runtime.waitForStop();
+    }
+  });
+
+  it("上游 429 保留结构化状态码，不需从错误文本提取", async () => {
+    const provider = new EastmoneyProvider({
+      pageSize: 2,
+      requestTimeoutMs: 1_000,
+      fetchImplementation: vi.fn(async () => new Response("", { status: 429 })),
+    });
+    const result = await provider.fetchPage("US", 2).catch((error: unknown) => sweepFailureReason(error, "fetch"));
+    expect(result).toEqual({ stage: "fetch", code: "HTTP_ERROR", httpStatus: 429 });
+  });
+
+  it("空的有效美股分页重试失败后不进入成功市场集合，保留上一轮覆盖", async () => {
+    const emptyFetch = vi.fn(async () => new Response(JSON.stringify({ rc: 0, data: { total: 3, diff: [] } })));
+    const upstream = new EastmoneyProvider({
+      pageSize: 2, requestTimeoutMs: 1_000, fetchImplementation: emptyFetch,
+    });
+    // An empty page beyond the newly reported total can be legitimate.
+    await expect(upstream.fetchPage("US", 3)).resolves.toMatchObject({ items: [], providerTotal: 3 });
+    emptyFetch.mockResolvedValueOnce(new Response(JSON.stringify({ rc: 0, data: { total: 3, diff: [{ f12: "X" }] } })));
+    await expect(upstream.fetchPage("US", 2)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    emptyFetch.mockClear();
+
+    const completeSweep = vi.fn();
+    const recordPageFailure = vi.fn();
+    const repository = fakeRepository({ completeSweep, recordPageFailure });
+    const provider = fakeProvider(async (market, page) => {
+      if (market === "US" && page === 2) return upstream.fetchPage(market, page);
+      return providerPage(market, page, market === "US" ? 3 : 0);
+    });
+    let report!: (event: RealMarketSweepDiagnostic) => void;
+    const observed = new Promise<RealMarketSweepDiagnostic>(resolve => { report = resolve; });
+    const runtime = new RealMarketRuntime(
+      repository, provider, runtimeConfig, undefined, undefined, undefined, undefined, report,
+    );
+    await runtime.initialize();
+    runtime.start();
+    try {
+      await expect(observed).resolves.toMatchObject({ outcome: "degraded", completedPages: 4,
+        failedPageSamples: [{ market: "US", page: 2, attempts: 3,
+          failures: Array.from({ length: 3 }, () => ({ stage: "fetch", code: "INVALID_RESPONSE" })) }],
+      });
+      expect(emptyFetch).toHaveBeenCalledTimes(3);
+      expect(recordPageFailure).toHaveBeenCalledOnce();
+      expect(completeSweep).toHaveBeenCalledWith(expect.objectContaining({
+        failedPages: 1,
+        successfulMarkets: new Set(["CN", "HK", "UK"]),
+      }));
+    } finally {
+      runtime.stop();
+      await runtime.waitForStop();
+    }
+  });
+
   it("全量同步按并发批次让出宏任务，HTTP 心跳不会等到 326 页全部写完", async () => {
     const totals = { CN: 646, HK: 1, US: 1, UK: 1 } as const;
     const fetchCalls: string[] = [];
@@ -301,21 +456,30 @@ describe("RealMarketRuntime 报价通知", () => {
 function fakeRepository(
   options: {
     startSweep?: () => void;
-    completeSweep?: () => void;
+    completeSweep?: (completion: Parameters<RealMarketRepository["completeSweep"]>[1]) => void;
+    pageStates?: ProviderPageState[];
+    recordPageFailure?: () => void;
     upsertProviderPage?: () => Promise<void>;
     sourcePage?: (
       instrumentId: string,
     ) => ProviderPageDescriptor | undefined;
   } = {},
 ): RealMarketRepository {
+  const quotes = new Map<string, RealQuoteRecord>();
   return {
-    getPageStates: () => [],
+    getQuote: (id: string) => quotes.get(id),
+    getPageStates: () => options.pageStates ?? [],
     latestCompletedSweep: async () => null,
     startSweep: async () => options.startSweep?.(),
-    upsertProviderPage: async () =>
-      options.upsertProviderPage?.(),
-    completeSweep: async () => options.completeSweep?.(),
-    recordPageFailure: async () => undefined,
+    upsertProviderPage: async (page: ProviderPage) => {
+      for (const { quote } of page.items) {
+        if (quote && !quotes.has(quote.instrumentId)) quotes.set(quote.instrumentId, quote);
+      }
+      await options.upsertProviderPage?.();
+    },
+    completeSweep: async (_id: string, completion: Parameters<RealMarketRepository["completeSweep"]>[1]) =>
+      options.completeSweep?.(completion),
+    recordPageFailure: async () => options.recordPageFailure?.(),
     getSourcePage: (instrumentId: string) =>
       options.sourcePage?.(instrumentId),
     listHeldInstrumentIds: async () => new Set<string>(),

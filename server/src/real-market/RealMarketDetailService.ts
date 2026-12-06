@@ -4,13 +4,18 @@ import type {
   ChartRange,
   ChartSeries,
   OrderBookSnapshot,
+  StockMarket,
 } from "@gupiaomoniqi/shared";
 import { RealMarketRepository } from "./RealMarketRepository.js";
-import { RealMarketRuntime } from "./RealMarketRuntime.js";
+import { RealMarketRuntime, type HistoryResult } from "./RealMarketRuntime.js";
 import type { ProviderCandle } from "./types.js";
 
 export class RealMarketDetailService {
-  readonly #lastHistoryAttempt = new Map<string, number>();
+  readonly #lastHistoryAttempt = new Map<string, {
+    at: number;
+    result?: HistoryResult;
+    pending?: Promise<HistoryResult>;
+  }>();
 
   constructor(
     private readonly repository: RealMarketRepository,
@@ -24,46 +29,81 @@ export class RealMarketDetailService {
     const instrument =
       this.repository.getInstrumentById(instrumentId);
     const quote = this.repository.getQuote(instrumentId);
-    if (!instrument || !quote) {
+    if (!instrument) {
       return undefined;
     }
 
     this.runtime.touchInstrument(instrumentId, "DETAIL");
     const key = `${instrumentId}:${range}`;
-    const minimumRetryMs = range === "INTRADAY" ? 60_000 : 60 * 60_000;
-    const lastAttempt = this.#lastHistoryAttempt.get(key) ?? 0;
-    let providerError: string | null = null;
-
-    if (Date.now() - lastAttempt >= minimumRetryMs) {
-      this.#lastHistoryAttempt.set(key, Date.now());
-      const result = await this.runtime.ensureHistory(
-        instrumentId,
-        range,
-      );
-      providerError = result.error;
+    const now = Date.now();
+    let attempt = this.#lastHistoryAttempt.get(key);
+    const incomplete = Boolean(attempt?.result?.error || attempt?.result?.fallbackError);
+    // Retry only this instrument/range on demand. Missing history must not wait
+    // a full hour, and concurrent viewers must not fan out upstream requests.
+    const minimumRetryMs = range === "INTRADAY" ? 60_000 : incomplete ? 2 * 60_000 : 60 * 60_000;
+    if (!attempt?.pending && (!attempt || now - attempt.at >= minimumRetryMs)) {
+      const next: NonNullable<typeof attempt> = { at: now };
+      next.pending = this.runtime.ensureHistory(instrumentId, range)
+        .then(result => (next.result = result))
+        .finally(() => { next.pending = undefined; });
+      this.#lastHistoryAttempt.set(key, next);
+      attempt = next;
     }
+    const result = attempt?.pending ? await attempt.pending : attempt?.result;
+    const providerError = result?.error;
+    const fallbackError = result?.fallbackError;
 
     const source = await this.repository.listCandles(
       instrumentId,
       intervalForRange(range),
       limitForRange(range),
     );
-    const selected = source.slice(-limitForRange(range));
-    const hasProviderHistory = selected.some(
-      (candle) => candle.source === "REAL_PROVIDER_HISTORY" || candle.source === "REAL_TENCENT_HISTORY",
-    );
+    const latest = range === "MONTH" || range === "YEAR"
+      ? deduplicateLongPeriods(source, range)
+      : source.slice(-limitForRange(range));
+    const session = range === "INTRADAY"
+      ? currentIntradayWindow(latest, instrument.market)
+      : latest;
+    const selected = range === "INTRADAY" && session.some(isProviderHistory)
+      ? session.filter(isProviderHistory)
+      : session;
+    const hasProviderHistory = selected.some(isProviderHistory);
+    const hasSnapshots = selected.some(candle => !isProviderHistory(candle));
+    const usesTencent = selected.some(candle => candle.source === "REAL_TENCENT_HISTORY");
+    const referencePrice = quote && (range !== "INTRADAY" || (
+      quote.sourceTimestampKnown !== false && selected.length > 0 &&
+        marketDate(selected.at(-1)!.time, instrument.market) === marketDate(quote.updatedAt, instrument.market)
+    )) ? quote.previousClose : undefined;
     const summarizedError = providerError
-      ? summarizeHistoryError(providerError)
+      ? summarizeHistoryError(providerError) + (fallbackError ? `；备用行情：${fallbackError}` : "")
       : null;
-    const notice =
-      selected.length === 0
-        ? summarizedError
-          ? `历史接口暂不可用：${summarizedError}`
-          :
-          "该市场暂未返回历史数据；系统不会生成虚假 K 线"
-        : !hasProviderHistory && providerError
-          ? `历史接口暂不可用，当前仅展示本地持续记录的真实快照：${summarizedError}`
-          : selected.some(c => c.source === "REAL_TENCENT_HISTORY") ? "东方财富历史暂缺，已按本股票与周期补取腾讯前复权历史" : null;
+    let notice: string | null = null;
+    if (selected.length === 0) {
+      notice = summarizedError
+        ? `历史接口暂不可用：${summarizedError}`
+        : "该市场暂未返回历史数据；系统不会生成虚假 K 线";
+    } else if (!hasProviderHistory) {
+      notice = "当前仅展示本地记录的报价快照，非完整历史" +
+        (summarizedError ? `：${summarizedError}` : "。");
+    } else if (summarizedError) {
+      notice = `历史更新失败，当前展示上次保留的数据：${summarizedError}`;
+    } else if (hasSnapshots) {
+      notice = "部分周期仅有报价快照，与供应商历史的价格口径可能不同。";
+    } else if (usesTencent) {
+      if (range === "YEAR") {
+        notice = "部分年份使用腾讯前复权月 K 聚合；东财已有年份优先，缺少覆盖的年份不补造。";
+        if (selected.some(candle => candle.source === "REAL_TENCENT_HISTORY" && candle.isPartial)) {
+          notice += "本年只统计已有的连续月线，未覆盖的月份不计入。";
+        }
+      } else {
+        notice = range === "INTRADAY"
+          ? "东方财富分时历史暂缺，当前展示腾讯分钟历史。"
+          : "东方财富历史暂缺，当前展示腾讯前复权历史。";
+      }
+    }
+    if (fallbackError && !summarizedError) {
+      notice = (notice ?? "") + `${range === "YEAR" ? "年" : "月"} K 覆盖不完整；备用行情：${fallbackError}。`;
+    }
 
     return {
       instrumentId,
@@ -72,9 +112,10 @@ export class RealMarketDetailService {
       source: "REAL_MARKET_RECORDED",
       candles: selected.map(toPublicCandle),
       coverageStart: selected[0]?.time ?? null,
-      updatedAt: quote.receivedAt,
-      referencePrice: quote.previousClose,
-      complete: hasProviderHistory,
+      updatedAt: selected.at(-1)?.updatedAt ?? quote?.receivedAt ?? instrument.sourceUpdatedAt,
+      referencePrice,
+      complete: hasProviderHistory && !hasSnapshots && !summarizedError && !fallbackError &&
+        !(range === "YEAR" && usesTencent && selected.length < limitForRange(range)),
       notice: notice ?? undefined,
     };
   }
@@ -107,6 +148,49 @@ export class RealMarketDetailService {
           : "当前没有可验证的真实五档盘口，系统不会用随机数据伪造。",
     };
   }
+}
+
+const MARKET_DATES: Record<StockMarket, Intl.DateTimeFormat> = {
+  CN: marketDateFormatter("Asia/Shanghai"),
+  HK: marketDateFormatter("Asia/Hong_Kong"),
+  US: marketDateFormatter("America/New_York"),
+  UK: marketDateFormatter("Europe/London"),
+};
+
+function marketDateFormatter(timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+}
+
+function currentIntradayWindow(candles: ProviderCandle[], market: StockMarket): ProviderCandle[] {
+  const last = candles.at(-1);
+  if (!last) return [];
+  const date = marketDate(last.time, market);
+  return candles.filter(candle => marketDate(candle.time, market) === date);
+}
+
+function marketDate(time: string, market: StockMarket): string {
+  const date = new Date(time);
+  return Number.isFinite(date.getTime()) ? MARKET_DATES[market].format(date) : "";
+}
+
+function isProviderHistory(candle: ProviderCandle): boolean {
+  return candle.source === "REAL_PROVIDER_HISTORY" || candle.source === "REAL_TENCENT_HISTORY";
+}
+
+function deduplicateLongPeriods(candles: ProviderCandle[], range: "MONTH" | "YEAR"): ProviderCandle[] {
+  const byPeriod = new Map<string, ProviderCandle>();
+  const length = range === "MONTH" ? 7 : 4;
+  const priority = (candle: ProviderCandle) => candle.source === "REAL_PROVIDER_HISTORY" ? 2
+    : candle.source === "REAL_TENCENT_HISTORY" ? 1 : 0;
+  for (const candle of candles) {
+    const key = candle.time.slice(0, length);
+    const previous = byPeriod.get(key);
+    if (!previous || priority(candle) > priority(previous) ||
+        priority(candle) === priority(previous) && candle.updatedAt >= previous.updatedAt) {
+      byPeriod.set(key, candle);
+    }
+  }
+  return [...byPeriod.values()];
 }
 
 function toPublicCandle(candle: ProviderCandle): Candle {

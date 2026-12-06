@@ -59,6 +59,20 @@ data class Instrument(
     val isTradable: Boolean,
     val lotSize: Int,
     val settlementCycle: SettlementCycle,
+    val marketCap: MarketCapitalization? = null,
+)
+
+data class MarketCapValue(
+    val amount: Double,
+    val currency: String,
+    val provider: String,
+    val sourceUpdatedAt: String?,
+    val observedAt: String,
+)
+
+data class MarketCapitalization(
+    val total: MarketCapValue? = null,
+    val circulating: MarketCapValue? = null,
 )
 
 data class Quote(
@@ -77,6 +91,7 @@ data class Quote(
     val updatedAt: String,
     val receivedAt: String? = null,
     val dataProvider: String? = null,
+    val sourceTimestampKnown: Boolean? = null,
 )
 
 data class MarketItem(

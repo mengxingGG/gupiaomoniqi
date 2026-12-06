@@ -2542,6 +2542,9 @@ private fun MarketItem.toUi(): StockUi = StockUi(
     tradable = instrument.isTradable,
     updatedAt = quote.updatedAt,
     dataProvider = quote.dataProvider,
+    receivedAt = quote.receivedAt,
+    sourceTimestampKnown = quote.sourceTimestampKnown,
+    marketCap = instrument.marketCap,
 )
 
 internal fun Candle.toUi(): CandleUi = CandleUi(
@@ -2552,6 +2555,7 @@ internal fun Candle.toUi(): CandleUi = CandleUi(
     close = close,
     volume = volume.toDouble(),
     averagePrice = averagePrice,
+    isPartial = isPartial,
 )
 
 private fun OrderBookLevel.toUi(): OrderBookLevelUi = OrderBookLevelUi(

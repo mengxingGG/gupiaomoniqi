@@ -2,12 +2,13 @@ import type {
   ChartSeries,
   DisplayCurrency,
   QuoteCurrency,
+  StockMarket,
 } from "@gupiaomoniqi/shared";
 import {
   type PointerEvent,
-  useId,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -17,9 +18,12 @@ import {
   quoteToDisplay,
   signedClass,
 } from "../format";
+import { chartHitIndex, chartSession, chartSlots, chartTimeLabel, chartZone, tradingDay } from "./chartPresentation";
 
 interface MarketChartProps {
   series: ChartSeries;
+  market?: StockMarket;
+  quoteTime?: string;
   quoteCurrency: QuoteCurrency;
   displayCurrency: DisplayCurrency;
 }
@@ -27,7 +31,7 @@ interface MarketChartProps {
 const WIDTH = 920;
 const HEIGHT = 470;
 const LEFT = 58;
-const RIGHT = 18;
+const RIGHT = 63;
 const PRICE_TOP = 18;
 const PRICE_BOTTOM = 286;
 const VOLUME_TOP = 306;
@@ -36,25 +40,33 @@ const MACD_TOP = 386;
 const MACD_BOTTOM = 448;
 
 export function MarketChart({
-  series,
+  series: rawSeries,
   quoteCurrency,
   displayCurrency,
+  market,
+  quoteTime,
 }: MarketChartProps) {
-  const gradientId = useId().replaceAll(":", "");
+  const zone = chartZone(market);
+  const { series, session } = useMemo(() => chartSession(rawSeries, zone, quoteTime), [rawSeries, zone, quoteTime]);
+  const dateLabel = (value: string) => chartTimeLabel(value, series.range, zone);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [showMacd, setShowMacd] = useState(false);
-  useEffect(() => setHoverIndex(null), [series.instrumentId, series.range]);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => setHoverIndex(null), [series.instrumentId, series.range, session]);
   const isKline = series.range !== "INTRADAY";
-  const chartHeight = isKline && !showMacd ? 380 : HEIGHT;
+  const chartHeight = isKline && showMacd ? HEIGHT : 380;
   const chart = useMemo(
     () =>
-      buildChartModel(series, quoteCurrency, displayCurrency),
-    [displayCurrency, quoteCurrency, series],
+      buildChartModel(series, quoteCurrency, displayCurrency, zone),
+    [displayCurrency, quoteCurrency, series, zone],
   );
-  const active =
-    hoverIndex === null
-      ? series.candles[series.candles.length - 1]
-      : series.candles[Math.min(hoverIndex, series.candles.length - 1)];
+  const rawActive = hoverIndex === null
+    ? series.candles.at(-1)
+    : series.candles[Math.min(hoverIndex, series.candles.length - 1)];
+  const average = rawActive?.averagePrice;
+  const active = rawActive
+    ? { ...rawActive, averagePrice: average && Number.isFinite(average) && average > 0 ? average : undefined }
+    : undefined;
   const activePoint =
     hoverIndex === null
       ? chart.candles[chart.candles.length - 1]
@@ -89,23 +101,22 @@ export function MarketChart({
   const activeX =
     hoverIndex === null
       ? null
-      : xFor(hoverIndex, series.candles.length);
+      : activePoint?.x ?? null;
 
   function handlePointerMove(event: PointerEvent<SVGSVGElement>) {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const relativeX =
-      ((event.clientX - bounds.left) / bounds.width) * WIDTH;
-    const ratio = Math.min(
-      1,
-      Math.max(0, (relativeX - LEFT) / (WIDTH - LEFT - RIGHT)),
-    );
-    setHoverIndex(
-      Math.round(ratio * (series.candles.length - 1)),
-    );
+    const svg = event.currentTarget;
+    const matrix = svg.getScreenCTM();
+    if (!matrix) return;
+    const point = svg.createSVGPoint();
+    point.x = event.clientX;
+    point.y = event.clientY;
+    const x = point.matrixTransform(matrix.inverse()).x;
+    const index = chartHitIndex(chart.centers, x, LEFT, chart.occupiedEnd);
+    if (index !== null) setHoverIndex(index);
   }
 
   return (
-    <div className={`market-chart ${isKline ? "kline-chart" : ""}`}>
+    <div className="market-chart kline-chart">
       {series.range === "INTRADAY" ? (
         <div className={`chart-status-strip ${statusTone}`}>
           <div className="chart-status-price">
@@ -154,13 +165,16 @@ export function MarketChart({
       ) : null}
 
       <div className="chart-readout">
-        {!isKline && <span>数据库记录</span>}
+        {!isKline && <span>1 分钟 K · {session ?? "交易日未知"}</span>}
+        {(series.range === "MONTH" || series.range === "YEAR") && (
+          <span>已有记录 {dateLabel(series.candles[0]!.time)} 至 {dateLabel(series.candles.at(-1)!.time)} · 共 {series.candles.length} 根{series.candles.length < 5 ? " · 记录较少" : ""}</span>
+        )}
         {!isKline && series.coverageStart ? (
           <span>
-            起点 {formatChartTime(series.coverageStart, series.range)}
+            起点 {dateLabel(series.coverageStart)}
           </span>
         ) : null}
-        <span>{formatChartTime(active.time, series.range)}</span>
+        <span>{dateLabel(active.time)}</span>
         <span>
           开 {formatQuoteMoney(active.open, quoteCurrency, displayCurrency)}
         </span>
@@ -179,13 +193,15 @@ export function MarketChart({
           </span>
         ) : null}
         <span>量 {formatNumber(active.volume, { compact: true })}</span>
-        {active.isPartial ? <span>本周期进行中</span> : null}
+        {partialLabel(active.time, series.range, zone, active.isPartial) && (
+          <span>{partialLabel(active.time, series.range, zone, active.isPartial)}</span>
+        )}
       </div>
 
       {series.range === "INTRADAY" ? (
         <div className="chart-intraday-readout">
           <span className="label">时间</span>
-          <strong>{formatChartTime(active.time, series.range)}</strong>
+          <strong>{dateLabel(active.time)}</strong>
           <span className="label">价格</span>
           <strong className={statusTone}>
             {formatQuoteMoney(active.close, quoteCurrency, displayCurrency)}
@@ -225,7 +241,26 @@ export function MarketChart({
           role="img"
           aria-label={`${series.range} 数据库行情图`}
           tabIndex={0}
-          onPointerMove={handlePointerMove}
+          onPointerDown={(event) => {
+            if (event.pointerType === "touch") touch.current = { x: event.clientX, y: event.clientY };
+            else handlePointerMove(event);
+          }}
+          onPointerMove={(event) => {
+            if (event.pointerType === "touch") {
+              if (!touch.current) return;
+              const dx = Math.abs(event.clientX - touch.current.x);
+              const dy = Math.abs(event.clientY - touch.current.y);
+              if (dx < 6 || dx <= dy) return;
+            }
+            handlePointerMove(event);
+          }}
+          onPointerUp={(event) => {
+            if (touch.current && Math.hypot(event.clientX - touch.current.x, event.clientY - touch.current.y) < 6) {
+              handlePointerMove(event);
+            }
+            touch.current = null;
+          }}
+          onPointerCancel={() => { touch.current = null; }}
           onPointerLeave={(e) => { if (e.pointerType === "mouse") setHoverIndex(null); }}
           onKeyDown={(e) => {
             if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -235,19 +270,6 @@ export function MarketChart({
             if (e.key === "Escape") setHoverIndex(null);
           }}
         >
-          <defs>
-            <linearGradient
-              id={gradientId}
-              x1="0"
-              y1="0"
-              x2="0"
-              y2="1"
-            >
-              <stop offset="0%" stopColor="#cf3f36" stopOpacity="0.22" />
-              <stop offset="100%" stopColor="#cf3f36" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-
           {chart.priceGrid.map((grid) => (
             <g key={grid.y}>
               <line
@@ -310,49 +332,44 @@ export function MarketChart({
             />
           ) : null}
 
-          {series.range === "INTRADAY" ? (
-            <>
-              <path
-                className="timeline-area"
-                d={`${chart.linePath} L ${WIDTH - RIGHT} ${PRICE_BOTTOM} L ${LEFT} ${PRICE_BOTTOM} Z`}
-                fill={`url(#${gradientId})`}
+          {chart.candles.map((candle, index) => (
+            <g className={`candle-${candle.direction}`} key={`${candle.time}-${index}`}>
+              <line
+                x1={candle.x}
+                x2={candle.x}
+                y1={candle.highY}
+                y2={candle.lowY}
               />
-              <path className="timeline-line" d={chart.linePath} />
-              {chart.averagePath ? (
-                <path className="timeline-average-line" d={chart.averagePath} />
-              ) : null}
-            </>
-          ) : (
-            chart.candles.map((candle) => (
-              <g
-                className={candle.close >= candle.open ? "candle-up" : "candle-down"}
-                key={candle.time}
-              >
+              {candle.direction === "flat" ? (
                 <line
-                  x1={candle.x}
-                  x2={candle.x}
-                  y1={candle.highY}
-                  y2={candle.lowY}
+                  x1={candle.x - candle.width / 2}
+                  x2={candle.x + candle.width / 2}
+                  y1={candle.closeY}
+                  y2={candle.closeY}
                 />
+              ) : (
                 <rect
                   x={candle.x - candle.width / 2}
                   y={Math.min(candle.openY, candle.closeY)}
                   width={candle.width}
                   height={Math.max(1.2, Math.abs(candle.openY - candle.closeY))}
                 />
-              </g>
-            ))
-          )}
+              )}
+            </g>
+          ))}
+          {!isKline && chart.averagePath ? (
+            <path className="timeline-average-line" d={chart.averagePath} />
+          ) : null}
 
           {isKline && chart.movingAverages.map((ma) => <path key={ma.period} d={ma.path} stroke={ma.color} className="kline-ma" />)}
           {isKline && chart.extremes.map((point) => <g key={point.kind}>
             <line className="kline-extreme-line" x1={point.x} x2={point.labelX} y1={point.y} y2={point.labelY} />
             <text className="kline-extreme" x={point.labelX} y={point.labelY - (point.kind === "high" ? 4 : -12)} textAnchor={point.anchor}>{point.value.toFixed(2)}</text>
           </g>)}
-          {chart.volumeBars.map((bar) => (
+          {chart.volumeBars.map((bar, index) => (
             <rect
-              className={bar.up ? "volume-up" : "volume-down"}
-              key={bar.time}
+              className={`volume-${bar.direction}`}
+              key={`${bar.time}-${index}`}
               x={bar.x - bar.width / 2}
               y={bar.y}
               width={bar.width}
@@ -430,7 +447,7 @@ export function MarketChart({
               top: `${Math.min(72, Math.max(2, (activePoint.closeY / chartHeight) * 100 - 4))}%`,
             }}
           >
-            <strong>{formatChartTime(active.time, series.range)}</strong>
+            <strong>{dateLabel(active.time)}</strong>
             <span>
               价 {formatQuoteMoney(active.close, quoteCurrency, displayCurrency)}
             </span>
@@ -456,7 +473,9 @@ function buildChartModel(
   series: ChartSeries,
   quoteCurrency: QuoteCurrency,
   displayCurrency: DisplayCurrency,
+  zone: string,
 ) {
+  const { centers, occupiedEnd, slot } = chartSlots(series.candles.map((candle) => candle.time), series.range, LEFT, WIDTH - RIGHT);
   const displayCandles = series.candles.map((candle) => ({
     ...candle,
     open: quoteToDisplay(candle.open, quoteCurrency, displayCurrency),
@@ -464,7 +483,7 @@ function buildChartModel(
     low: quoteToDisplay(candle.low, quoteCurrency, displayCurrency),
     close: quoteToDisplay(candle.close, quoteCurrency, displayCurrency),
     averagePrice:
-      candle.averagePrice === undefined
+      candle.averagePrice === undefined || !Number.isFinite(candle.averagePrice) || candle.averagePrice <= 0
         ? undefined
         : quoteToDisplay(
             candle.averagePrice,
@@ -494,6 +513,7 @@ function buildChartModel(
   const intradayOffset =
     series.range === "INTRADAY" && referencePrice !== undefined
       ? Math.max(
+          pricePadding,
           Math.abs(maximum - referencePrice),
           Math.abs(referencePrice - minimum),
           ...averagePrices.map((value) => Math.abs(value - referencePrice)),
@@ -511,42 +531,32 @@ function buildChartModel(
     PRICE_BOTTOM -
     ((price - priceMin) / Math.max(Number.EPSILON, priceMax - priceMin)) *
       (PRICE_BOTTOM - PRICE_TOP);
-  const candleWidth = Math.max(
-    1.4,
-    Math.min(
-      9,
-      ((WIDTH - LEFT - RIGHT) / displayCandles.length) * 0.62,
-    ),
-  );
-  const candles = displayCandles.map((candle, index) => ({
-    ...candle,
-    x: xFor(index, displayCandles.length),
-    openY: priceY(candle.open),
-    highY: priceY(candle.high),
-    lowY: priceY(candle.low),
-    closeY: priceY(candle.close),
-    averageY:
-      candle.averagePrice === undefined
-        ? null
-        : priceY(candle.averagePrice),
-    width: candleWidth,
-  }));
-  const linePath = candles
-    .map(
-      (candle, index) =>
-        `${index === 0 ? "M" : "L"} ${candle.x.toFixed(2)} ${candle.closeY.toFixed(2)}`,
-    )
-    .join(" ");
-  const averagePath = candles
-    .filter(
-      (candle): candle is (typeof candles)[number] & { averageY: number } =>
-        candle.averageY !== null,
-    )
-    .map(
-      (candle, index) =>
-        `${index === 0 ? "M" : "L"} ${candle.x.toFixed(2)} ${candle.averageY.toFixed(2)}`,
-    )
-    .join(" ");
+  const candles = displayCandles.map((candle, index) => {
+    const x = centers[index]!;
+    const previousGap = index > 0 ? x - centers[index - 1]! : slot;
+    const nextGap = index + 1 < centers.length ? centers[index + 1]! - x : slot;
+    return {
+      ...candle,
+      x,
+      openY: priceY(candle.open),
+      highY: priceY(candle.high),
+      lowY: priceY(candle.low),
+      closeY: priceY(candle.close),
+      averageY: candle.averagePrice === undefined ? null : priceY(candle.averagePrice),
+      direction: candle.close > candle.open ? "up" : candle.close < candle.open ? "down" : "flat",
+      width: Math.max(.4, Math.min(14, previousGap * .64, nextGap * .64, slot * .64)),
+    };
+  });
+  let knownAverage = false;
+  const averagePath = candles.map((candle) => {
+    if (candle.averageY === null) {
+      knownAverage = false;
+      return "";
+    }
+    const segment = `${knownAverage ? "L" : "M"} ${candle.x} ${candle.averageY}`;
+    knownAverage = true;
+    return segment;
+  }).join(" ");
   const volumeMax = Math.max(
     1,
     ...displayCandles.map((candle) => candle.volume),
@@ -554,14 +564,11 @@ function buildChartModel(
   const volumeBars = candles.map((candle) => ({
     time: candle.time,
     x: candle.x,
-    width: candleWidth,
+    width: candle.width,
     y:
       VOLUME_BOTTOM -
       (candle.volume / volumeMax) * (VOLUME_BOTTOM - VOLUME_TOP),
-    up:
-      series.range === "INTRADAY" && referencePrice !== undefined
-        ? candle.close >= referencePrice
-        : candle.close >= candle.open,
+    direction: candle.direction,
   }));
   const macd = calculateMacd(displayCandles.map((item) => item.close));
   const macdExtent = Math.max(
@@ -579,21 +586,21 @@ function buildChartModel(
   const macdBars = macd.map((item, index) => ({
     ...item,
     time: displayCandles[index]!.time,
-    x: xFor(index, displayCandles.length),
-    width: candleWidth,
+    x: centers[index]!,
+    width: candles[index]!.width,
     y: macdY(item.histogram),
     value: item.histogram,
   }));
   const difPath = macd
     .map(
       (item, index) =>
-        `${index === 0 ? "M" : "L"} ${xFor(index, macd.length).toFixed(2)} ${macdY(item.dif).toFixed(2)}`,
+        `${index === 0 ? "M" : "L"} ${centers[index]!.toFixed(2)} ${macdY(item.dif).toFixed(2)}`,
     )
     .join(" ");
   const deaPath = macd
     .map(
       (item, index) =>
-        `${index === 0 ? "M" : "L"} ${xFor(index, macd.length).toFixed(2)} ${macdY(item.dea).toFixed(2)}`,
+        `${index === 0 ? "M" : "L"} ${centers[index]!.toFixed(2)} ${macdY(item.dea).toFixed(2)}`,
     )
     .join(" ");
   const priceGridCount = series.range === "INTRADAY" ? 7 : 5;
@@ -636,16 +643,16 @@ function buildChartModel(
           (WIDTH - LEFT - RIGHT),
     }),
   );
-  const timeLabels = labelIndexes.map((index, labelIndex) => ({
-    x: xFor(index, displayCandles.length),
-    text: displayCandles[index] ? formatChartTime(displayCandles[index]!.time, series.range) : "",
-    anchor:
-      labelIndex === 0
-        ? ("start" as const)
-        : labelIndex === 2
-          ? ("end" as const)
-          : ("middle" as const),
-  }));
+  const timeLabels: { x: number; text: string; anchor: "middle" }[] = [];
+  // Preserve the newest label when a 1–4 candle history has too little space.
+  for (const index of new Set([labelIndexes.at(-1)!, labelIndexes[0]!, labelIndexes[1]!])) {
+    if (!displayCandles[index]) continue;
+    const text = chartTimeLabel(displayCandles[index]!.time, series.range, zone);
+    const half = text.length * 5.5;
+    const x = Math.max(LEFT + half, Math.min(WIDTH - RIGHT - half, centers[index]!));
+    if (timeLabels.some((label) => Math.abs(label.x - x) < half + label.text.length * 5.5 + 8)) continue;
+    timeLabels.push({ x, text, anchor: "middle" });
+  }
 
   const extremes = displayCandles.length === 0 ? [] : (["high", "low"] as const).map((kind) => {
     const i = displayCandles.reduce((best, c, index) => (kind === "high" ? c.high > displayCandles[best]!.high : c.low < displayCandles[best]!.low) ? index : best, 0);
@@ -654,10 +661,11 @@ function buildChartModel(
     return { kind, x: point.x, y: priceY(point[kind]), value: point[kind], labelX: point.x + (toLeft ? -24 : 24), labelY: priceY(point[kind]) + (kind === "high" ? -10 : 10), anchor: toLeft ? "end" as const : "start" as const };
   });
   return {
-    movingAverages: movingAverages.map((ma) => ({ ...ma, path: ma.values.flatMap((v, i) => v === null ? [] : [`${i === ma.period - 1 ? "M" : "L"} ${xFor(i, candles.length)} ${priceY(v)}`]).join(" ") })),
+    movingAverages: movingAverages.map((ma) => ({ ...ma, path: ma.values.flatMap((v, i) => v === null ? [] : [`${i === ma.period - 1 ? "M" : "L"} ${centers[i]} ${priceY(v)}`]).join(" ") })),
     extremes,
     candles,
-    linePath,
+    centers,
+    occupiedEnd,
     averagePath,
     volumeBars,
     macdBars,
@@ -701,13 +709,6 @@ function exponentialMovingAverage(values: number[], period: number) {
   return result;
 }
 
-function xFor(index: number, length: number): number {
-  return (
-    LEFT +
-    (index / Math.max(1, length - 1)) * (WIDTH - LEFT - RIGHT)
-  );
-}
-
 function compactPrice(value: number): string {
   if (Math.abs(value) >= 10_000) {
     return formatNumber(value, { compact: true });
@@ -718,22 +719,11 @@ function compactPrice(value: number): string {
   return value.toFixed(2);
 }
 
-function formatChartTime(time: string, range: ChartSeries["range"]): string {
-  const value = new Date(time);
-
-  if (range === "INTRADAY") {
-    return value.toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  }
-
-  return value.toLocaleDateString("zh-CN", {
-    year: range === "DAY" ? undefined : "2-digit",
-    month: "2-digit",
-    day: range === "DAY" ? "2-digit" : undefined,
-  });
+function partialLabel(time: string, range: ChartSeries["range"], zone: string, isPartial?: boolean) {
+  const today = tradingDay(new Date().toISOString(), zone);
+  if (range === "MONTH" && today && today.slice(0, 7) === time.slice(0, 7)) return "本月未结束";
+  if (range === "YEAR" && today && today.slice(0, 4) === time.slice(0, 4)) return "本年未结束";
+  return isPartial ? "未收完" : undefined;
 }
 
 function formatChangePercent(current: number, reference: number): string {

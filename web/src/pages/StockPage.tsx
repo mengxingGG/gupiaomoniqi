@@ -3,6 +3,7 @@ import type {
   ChartSeries,
   DisplayCurrency,
   MarketItem,
+  Instrument,
   MarketMode,
   OrderBookSnapshot,
   OrderSubmissionResult,
@@ -22,6 +23,7 @@ import {
   removeWatchlist,
 } from "../api";
 import { MarketChart } from "../components/MarketChart";
+import { chartZone } from "../components/chartPresentation";
 import { OrderBookPanel } from "../components/OrderBookPanel";
 import { TradeTicket } from "../components/TradeTicket";
 import {
@@ -290,6 +292,9 @@ export function StockPage({
   }
 
   const movement = signedClass(item.quote.changePercent);
+  const timestampKnown = item.quote.sourceTimestampKnown !== false;
+  const zone = mode === "REAL" ? chartZone(item.instrument.market) : chartZone();
+  const sourceTime = timestampKnown ? formatObservationTime(item.quote.updatedAt, zone) : "来源时间未知";
 
   return (
     <main className="page-shell stock-page">
@@ -319,7 +324,7 @@ export function StockPage({
             </div>
             <p>
               {marketLabel(item.instrument.market)} · {item.instrument.symbol} ·{" "}
-              {item.instrument.industry} · 更新 {new Date(item.quote.updatedAt).toLocaleString("zh-CN")} · 显示 {displayCurrency}
+              {item.instrument.industry} · {mode === "REAL" && !timestampKnown ? sourceTime : "更新 " + sourceTime} · 显示 {displayCurrency}
             </p>
           </div>
         </div>
@@ -429,6 +434,8 @@ export function StockPage({
                   displayCurrency={displayCurrency}
                   quoteCurrency={item.quote.quoteCurrency}
                   series={chart}
+                  market={mode === "REAL" ? item.instrument.market : undefined}
+                  quoteTime={timestampKnown ? item.quote.updatedAt : undefined}
                 />
               </>
             )}
@@ -562,16 +569,24 @@ export function StockPage({
                 <dd>{mode}</dd>
               </div>
               {mode === "REAL" ? (
-                <div>
-                  <dt>行情时间</dt>
-                  <dd>
-                    {new Date(
-                      item.quote.updatedAt,
-                    ).toLocaleString("zh-CN", { hour12: false })}
-                  </dd>
-                  <dt>报价来源</dt>
-                  <dd>{item.quote.dataProvider === "TENCENT" ? "腾讯 · 单股补缺（可能延迟）" : item.quote.dataProvider === "SINA" ? "新浪 · 单股补缺" : "东方财富"}</dd>
-                </div>
+                <>
+                  <div>
+                    <dt>行情时间</dt>
+                    <dd>{sourceTime}</dd>
+                  </div>
+                  {!timestampKnown && item.quote.receivedAt ? (
+                    <div>
+                      <dt>本次接收时间</dt>
+                      <dd>{formatObservationTime(item.quote.receivedAt, zone)}</dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>报价来源</dt>
+                    <dd>{item.quote.dataProvider === "TENCENT" ? "腾讯 · 单股补缺（可能延迟）" : item.quote.dataProvider === "SINA" ? "新浪 · 单股补缺" : item.quote.dataProvider === "EASTMONEY" ? "东方财富" : "未标明"}</dd>
+                  </div>
+                  <MarketCapFact label="总市值" observation={item.instrument.marketCap?.total} zone={zone} />
+                  <MarketCapFact label="流通市值" observation={item.instrument.marketCap?.circulating} zone={zone} />
+                </>
               ) : null}
             </dl>
           </section>
@@ -579,6 +594,33 @@ export function StockPage({
       </div>
     </main>
   );
+}
+
+type CapObservation = NonNullable<NonNullable<Instrument["marketCap"]>["total"]>;
+
+function MarketCapFact({ label, observation, zone }: {
+  label: string;
+  observation?: CapObservation;
+  zone: string;
+}) {
+  return (
+    <div className="market-cap-fact">
+      <dt>{label}</dt>
+      <dd>{observation && Number.isFinite(observation.amount) && observation.amount > 0 ? (
+        <>
+          <strong>{formatNumber(observation.amount, { compact: true })} {observation.currency}</strong>
+          <small>{observation.provider === "EASTMONEY" ? "东方财富" : observation.provider} · {observation.sourceUpdatedAt ? "源 " + formatObservationTime(observation.sourceUpdatedAt, zone) : "采集 " + formatObservationTime(observation.observedAt, zone)}</small>
+        </>
+      ) : "暂无已核实数据"}</dd>
+    </div>
+  );
+}
+
+function formatObservationTime(timestamp: string, zone: string): string {
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleString("zh-CN", { timeZone: zone, hour12: false })
+    : "—";
 }
 
 function QuoteStat({ label, value }: { label: string; value: string }) {

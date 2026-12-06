@@ -1,3 +1,4 @@
+import { readEastmoneyAMarketCap } from "./RealMarketCaps.js";
 import type {
   CandleSource,
   ChartRange,
@@ -140,6 +141,8 @@ const MARKET_CONFIG: Record<StockMarket, MarketProviderConfig> = {
 export const REAL_MARKETS: StockMarket[] = ["CN", "HK", "US", "UK"];
 
 export class EastmoneyProviderError extends Error {
+  readonly httpStatus?: number;
+
   constructor(
     message: string,
     readonly code:
@@ -147,9 +150,11 @@ export class EastmoneyProviderError extends Error {
       | "INVALID_RESPONSE"
       | "PROVIDER_REJECTED"
       | "NO_DATA",
+    details?: { httpStatus?: number; cause?: unknown },
   ) {
-    super(message);
+    super(message, { cause: details?.cause });
     this.name = "EastmoneyProviderError";
+    this.httpStatus = details?.httpStatus;
   }
 }
 
@@ -208,7 +213,11 @@ export class EastmoneyProvider {
     const providerTotal = integerValue(data.total);
     const rows = rowList(data.diff);
 
-    if (providerTotal < 0 || (page === 1 && rows.length === 0)) {
+    // An empty in-range page is not a successful snapshot: completing the
+    // market sweep could otherwise deactivate all previously seen rows on it.
+    // Allow an empty out-of-range page when the provider's universe shrinks.
+    const expectsRows = page === 1 || (page - 1) * this.options.pageSize < providerTotal;
+    if (providerTotal < 0 || (expectsRows && rows.length === 0)) {
       throw new EastmoneyProviderError(
         `东方财富 ${market} 第 ${page} 页结构无效`,
         "INVALID_RESPONSE",
@@ -232,6 +241,12 @@ export class EastmoneyProvider {
         ): item is ProviderInstrumentSnapshot => item !== null,
       );
     const items = uniqueProviderItems(normalizedItems);
+    if (expectsRows && items.length === 0) {
+      throw new EastmoneyProviderError(
+        `东方财富 ${market} 第 ${page} 页没有有效标的`,
+        "INVALID_RESPONSE",
+      );
+    }
 
     return {
       market,
@@ -342,21 +357,18 @@ export class EastmoneyProvider {
 
     if (rows.length === 0) {
       throw new EastmoneyProviderError(
-        `东方财富没有返回 ${instrument.symbol} 的日 K 数据`,
+        `东方财富没有返回 ${instrument.symbol} 的${{ DAY: "日", MONTH: "月", YEAR: "年" }[range]} K 数据`,
         "NO_DATA",
       );
     }
 
-    const now = this.#clock().toISOString();
+    const now = this.#clock();
+    const asOf = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: MARKET_CONFIG[instrument.market].timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(now);
+    const updatedAt = now.toISOString();
     const candles = rows
-      .map((value) =>
-        normalizeKlineRow(
-          String(value),
-          instrument,
-          now,
-          range === "DAY" ? "DAY" : range,
-        ),
-      )
+      .map(value => normalizeKlineRow(String(value), instrument, updatedAt, range, asOf))
       .filter((candle): candle is ProviderCandle => candle !== null);
     if (candles.length !== rows.length) throw new EastmoneyProviderError(
       `${instrument.symbol} 历史记录存在缺失字段，需要按股票补取完整区间`, "INVALID_RESPONSE",
@@ -422,7 +434,11 @@ export class EastmoneyProvider {
           "Chrome/138.0 Safari/537.36 StockSimulator/3.0",
       },
     }).then(response => {
-      if (response.status >= 500) throw new Error(`HTTP ${response.status}`);
+      if (response.status >= 500) {
+        throw new EastmoneyProviderError(`HTTP ${response.status}`, "HTTP_ERROR", {
+          httpStatus: response.status,
+        });
+      }
       return response;
     }).catch(async (error: unknown) => {
       // 列表分片和盘口也需要兼容通道；取消请求时不再启动 Python。
@@ -440,6 +456,10 @@ export class EastmoneyProvider {
               summarizeProviderError(fallbackError)
             }`,
             "HTTP_ERROR",
+            {
+              httpStatus: error instanceof EastmoneyProviderError ? error.httpStatus : undefined,
+              cause: error,
+            },
           );
         }
       }
@@ -449,6 +469,7 @@ export class EastmoneyProvider {
       throw new EastmoneyProviderError(
         `东方财富返回 HTTP ${response.status}`,
         "HTTP_ERROR",
+        { httpStatus: response.status },
       );
     }
 
@@ -611,7 +632,8 @@ function normalizeListRow(
   }
 
   const providerSecId = `${marketCode}.${symbol}`;
-  const sourceTimestamp = timestampValue(row.f124, receivedAt);
+  const verifiedSourceTime = verifiedProviderTimestamp(row.f124, receivedAt);
+  const sourceTimestamp = verifiedSourceTime ?? receivedAt.toISOString();
   const current = priceValue(row.f2);
   const previousClose = priceValue(row.f18);
   const open = priceValue(row.f17);
@@ -641,8 +663,11 @@ function normalizeListRow(
     isActive: true,
   };
 
+  const marketCap = readEastmoneyAMarketCap(
+    row, config.market, marketCode, symbol, receivedAt.toISOString(), verifiedSourceTime,
+  );
   if (!hasQuote) {
-    return { instrument, quote: null };
+    return { instrument, quote: null, ...(marketCap ? { marketCap } : {}) };
   }
 
   const factor = config.sourcePriceScale * config.conversionRate;
@@ -676,6 +701,7 @@ function normalizeListRow(
             normalizedPrevious) *
           100,
     updatedAt: sourceTimestamp,
+    sourceTimestampKnown: verifiedSourceTime !== null,
     receivedAt: receivedAt.toISOString(),
     rawCurrentPrice: current,
     rawPreviousClose: previousClose,
@@ -683,7 +709,7 @@ function normalizeListRow(
     rawHighPrice: high > 0 ? high : Math.max(current, open),
     rawLowPrice: low > 0 ? low : Math.min(current, open || current),
   };
-  return { instrument, quote };
+  return { instrument, quote, ...(marketCap ? { marketCap } : {}) };
 }
 
 function uniqueProviderItems(
@@ -707,6 +733,7 @@ function normalizeKlineRow(
   instrument: RealInstrumentRecord,
   updatedAt: string,
   interval: "DAY" | "MONTH" | "YEAR",
+  asOf: string,
 ): ProviderCandle | null {
   const parts = value.split(",");
   const date = parts[0];
@@ -727,18 +754,23 @@ function normalizeKlineRow(
     return null;
   }
 
+  const bucket = normalizePeriodTime(date, interval);
+  const calendarDate = new Date(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(calendarDate.getTime()) || calendarDate.toISOString().slice(0, 10) !== date) return null;
+  const periodLength = interval === "YEAR" ? 4 : interval === "MONTH" ? 7 : 10;
+  if (interval !== "DAY" && date.slice(0, periodLength) > asOf.slice(0, periodLength)) return null;
   const factor = priceFactor(instrument.market);
   return {
     instrumentId: instrument.id,
     interval,
-    time: normalizePeriodTime(date, interval),
+    time: bucket,
     open: open * factor,
     high: high * factor,
     low: low * factor,
     close: close * factor,
     volume: Math.max(0, volume),
     source: "REAL_PROVIDER_HISTORY",
-    isPartial: false,
+    isPartial: interval !== "DAY" && date.slice(0, periodLength) === asOf.slice(0, periodLength),
     updatedAt,
   };
 }
@@ -794,16 +826,9 @@ function normalizePeriodTime(
   date: string,
   interval: "DAY" | "MONTH" | "YEAR",
 ): string {
-  if (interval === "DAY") {
-    return `${date}T00:00:00.000Z`;
-  }
-  if (/^\d{4}-\d{2}$/.test(date)) {
-    return `${date}-01T00:00:00.000Z`;
-  }
-  if (/^\d{4}$/.test(date)) {
-    return `${date}-01-01T00:00:00.000Z`;
-  }
-  return `${date}T00:00:00.000Z`;
+  const bucket = interval === "YEAR" ? `${date.slice(0, 4)}-01-01`
+    : interval === "MONTH" ? `${date.slice(0, 7)}-01` : date;
+  return `${bucket}T00:00:00.000Z`;
 }
 
 function normalizeOrderBookSide(
@@ -886,6 +911,15 @@ function integerValue(value: unknown): number {
 function priceValue(value: unknown): number {
   const number = numericValue(value);
   return number > 0 ? number : 0;
+}
+
+function verifiedProviderTimestamp(value: unknown, receivedAt: Date): string | null {
+  const seconds = numericValue(value);
+  const milliseconds = seconds * 1_000;
+  return Number.isSafeInteger(seconds) && seconds > 1_000_000_000 &&
+      milliseconds <= receivedAt.getTime()
+    ? new Date(milliseconds).toISOString()
+    : null;
 }
 
 function timestampValue(value: unknown, fallback: Date): string {

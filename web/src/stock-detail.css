@@ -21,3 +21,8 @@
 .kline-chart svg { touch-action: pan-y; }
 .kline-chart svg:focus-visible { outline: 2px solid #385f91; outline-offset: 3px; }
 @media (max-width: 600px) { .kline-chart .chart-axis-label, .kline-chart .chart-time-label, .kline-chart .chart-section-label, .kline-extreme { font-size: 21px; } }
+
+.kline-chart .candle-flat line { stroke: #4c535c; stroke-width: .9; vector-effect: non-scaling-stroke; }
+.kline-chart .volume-flat { fill: #4c535c; }
+
+.stock-facts .market-cap-fact small { display: block; font-weight: normal; color: var(--muted); margin-top: 4px; font-size: .82em; }

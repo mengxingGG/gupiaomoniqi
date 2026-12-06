@@ -1,94 +1,127 @@
 # 四海股票模拟盘
 
-一个同时提供虚拟市场和真实行情模拟交易的股票练习程序。所有交易均为模拟，不会连接券商或产生真实资金风险。
+用虚拟资金练习看盘、下单和管理持仓。你可以进入系统生成的虚拟市场，也可以跟随沪深、港股、美股和英股的真实行情做模拟交易。两个模拟盘分别记录资金、持仓、委托和成交。
 
-## 主要功能
+**支持 Web 和 Android。所有委托均为模拟，不连接券商，也不涉及真实资金。**
 
-- 内置沪深、港股、美股、英股各 300 只模拟股票，共 1200 只。
-- 支持真实行情模拟盘，与虚拟盘使用独立资金、持仓和成交记录。
-- 支持市价单、限价单、撤单和订单管理；可按手、数量或资金比例交易，并区分 T+0、T+1 规则。
-- 提供自选股、持仓优先刷新、分时与 K 线图、盘口和账户详情。
-- 内置有投资周期、持仓逻辑和共享市场因子的规则 AI 2.0；模拟盘还可选接入 OpenAI 兼容 LLM，运行 10 名不同风格的智能交易者。
-- 虚拟行情包含持久化公司价值、市场/行业周期、事件生命周期和长期资金所有权信号，不再只依赖短期随机波动。
-- 提供 Web 页面和 Android 客户端。
-- 注册邮箱先通过六位验证码验证；支持邮箱找回密码；旧账户登录或自动登录后会强制验证并补充邮箱，也支持服务器本机紧急重置。
+[打开网页版](https://gupiaomoniqi.org) · [下载 Android APK](https://github.com/mengxingGG/gupiaomoniqi/releases) · [查看更新记录](docs/releases/release-notes.md)
 
-## Windows 一键启动
+## 界面预览
 
-需要 Node.js 22 或更高版本。
+| Android · 1 分钟 K | Android · 真实行情年 K |
+| :---: | :---: |
+| <img src="docs/screenshots/android-minute-fixture.png" alt="Android 1 分钟 K 测试画面：价格蜡烛、选中十字线、成交量和交易所本地时间轴" width="320"> | <img src="docs/screenshots/android-year-dell.png" alt="Android 戴尔真实行情年 K：可用年份、成交量和本年未结束提示" width="320"> |
+| 测试数据，用于展示分钟蜡烛、成交量和时间读数。 | 模拟器捕获的真实行情示例；截图报价不代表当前价格。 |
 
-```bat
-start.bat
-```
+**Web · 分时与年 K**（离线测试数据）
 
-`start.bat` 会准备本地数据库并统一启动后端和前端，不会启动或重启域名隧道。
+<img src="docs/screenshots/web-minute-fixture.png" alt="Web 分时：1 分钟蜡烛、涨跌幅刻度、时间轴和成交量" width="760">
 
-部署机上的 Cloudflare 域名保活独立运行：
+<details>
+<summary>查看 Web 年 K：只有四根记录时的显示</summary>
 
-```bat
-start-domain.bat
-```
+<img src="docs/screenshots/web-year-fixture.png" alt="Web 年 K：四根蜡烛靠左、成交量对齐，并标明历史覆盖范围" width="760">
 
-该脚本只负责安装或恢复隧道计划任务。已经运行的隧道会直接复用，不会因为应用更新而主动更换地址。
+</details>
 
-## 手动开发
+## 两种模式
+
+|  | 虚拟市场 | 真实行情模拟盘 |
+| --- | --- | --- |
+| **行情来源** | 由模拟引擎生成。内置四个市场各 300 只股票，共 1,200 只。 | 使用外部供应商的实际报价与历史数据；供应商覆盖范围按市场和数据类型而异。 |
+| **练习内容** | 不依赖即时外部行情练习下单，并观察公司价值、行业周期、事件和模拟交易者怎样影响价格。 | 用外部行情价格练习看盘、模拟委托、撤单和跟踪持仓。 |
+
+支持市价单、限价单和撤单，可按手数、股数或资金比例下单，按市场规则模拟 T+0 / T+1。你可以把股票加入自选，在个股页查看分时、日 K、月 K、年 K 和盘口。Android 端还提供 AI 助手；助手提出的模拟交易须逐笔由你确认。
+
+## 最新更新
+
+### 2026-12-06
+
+- Web 和 Android 分时统一为 1 分钟蜡烛，时间按交易所显示。月 K、年 K 记录少时从左按固定间距排，右侧留白；点选、价格和成交量读数对齐。
+- 真实行情按标的、周期补缺。东财已有的有效周期优先，腾讯前复权月线补齐可验证的 A 股月／年 K；数据不足不补造，当年未结束会标注。
+- 行情页区分来源时间、接收时间和未知时间；成功但不完整的分页不会误隐藏标的。Android 搜索框保留输入顺序和光标。
+- 实盘模拟的个股资料可查看已核实的沪深 A 股总市值和流通市值，保留人民币金额、来源和时间。缺失不显示为零，未验证市场暂不显示。
+
+完整记录：[发布更新](docs/releases/release-notes.md)。
+
+## 快速开始
+
+### Web 和 Android
+
+直接访问 [网页版](https://gupiaomoniqi.org)，或从 [GitHub Releases](https://github.com/mengxingGG/gupiaomoniqi/releases) 下载 Android APK。正式 APK 使用项目的服务地址，无需手填；App 设置页可检查更新。覆盖安装需要使用与旧版本一致的签名。
+
+### 本地运行
+
+需要 **Node.js 22 或更高版本**。Windows 可在仓库根目录运行 `start.bat`，初始化本地数据库并启动 Web 和 API。Cloudflare 域名隧道单独由 `start-domain.bat` 管理，本地开发不用启动隧道。
+
+也可在仓库根目录执行：
 
 ```bash
-npm install
+npm ci
 npm run local:prepare
 npm run dev
 ```
 
-默认地址：
+- Web：<http://localhost:5173>
+- API：<http://localhost:3100>
+- 服务与行情状态：<http://localhost:3100/api/health>
 
-- Web：`http://localhost:5173`
-- API：`http://localhost:3100`
-- 健康检查：`http://localhost:3100/api/health`
+首次初始化会准备虚拟市场股票池。已有可用数据库时不会覆盖股票池。
 
-本地首次初始化会使用沪深、港股、美股、英股各 300 只的种子数据。已有可用数据库时不会覆盖股票池。
+## 配置与部署
 
-## 持久配置与 SMTP
+按需将 [`config.example.json`](config.example.json) 复制为 `config.json`。SMTP 和可选的 OpenAI 兼容 LLM 交易者默认关闭。不要提交实际配置、API Key 或 SMTP 授权码；公网模型地址应使用 HTTPS。
 
-复制根目录的 `config.example.json` 为 `config.json`。`smtp` 支持 QQ 邮箱 `smtp.qq.com:465` SSL 与授权码，仅发送验证码、不接收邮件；`llmTrading` 可接入 MiniMax 或 llama.cpp 等 OpenAI 兼容服务。`jsonSchemaMode` 默认 `object`，使用 MiniMax 兼容的 `json_object`；只有确认提供方支持严格 JSON Schema 时才设为 `strict`。
+配置按显式启动参数、`APP_CONFIG_PATH`、工作目录 `config.json` 的优先顺序查找。部署时将持久配置、行情数据库和助手数据放在发行目录之外，备份后再升级。发布 APK 不会自动更新服务端；请先在测试环境确认两端的兼容性。
 
-配置路径统一按“显式启动参数 → `APP_CONFIG_PATH` → 工作目录 `config.json`”解析。Linux systemd 固定读取 `/var/lib/gupiaomoniqi/config.json`，Windows 启动器读取持久数据目录，应用更新不会覆盖。`llmTrading` 修改后自动热重载；坏 JSON 或文件短暂缺失时继续使用上一份有效配置。SMTP 修改仍需受控重启。HTTP LLM 地址仅允许本机或可信局域网；公网模型接口请使用 HTTPS。具体部署和权限见 [运行性能与账户恢复](docs/运行性能与账户恢复.md)。
+- SMTP 用于注册验证码和密码重置，配置变更需要受控重启。
+- 可选 LLM 交易者用于虚拟市场模拟，`jsonSchemaMode` 默认 `object`，确定提供方支持严格 JSON Schema 后才设为 `strict`。
 
-## 性能与账户恢复
+## 真实行情缺失或延迟怎么办
 
-服务端保留 4 GB V8 堆安全围栏，分钟 K 线采用有界内存缓存和按需历史查询；真实行情全市场默认 5 分钟刷新一轮，自选、持仓和详情热页仍按秒刷新。SMTP 配置、旧账户补邮箱和本机紧急改密命令见 [运行性能与账户恢复](docs/运行性能与账户恢复.md)。
+`/api/health` 返回 HTTP 200 只说明应用能响应。行情同步状态在响应的 `realMarket` 中。若它显示 `DEGRADED`，比较分市场扫描结果、失败页和最后成功时间，不要把保留的旧报价当成本轮成功更新。
 
-规则 AI 2.0、长期价值锚、所有权溢价和事件状态说明见 [规则 AI 2.0 与市场状态引擎](docs/规则AI2.0与市场状态引擎.md)。自动模拟事件可通过 `VIRTUAL_MARKET_EVENTS_ENABLED=false` 关闭。
+系统会保留最近成功的行情。在支持的市场和数据类型上，主源缺失时可以按单股尝试其他供应商；不同供应商的市场、分时、历史 K 线及盘口覆盖并不相同。**有最新报价不代表历史 K 线完整，补缺也不代表失败的全市场分页已恢复。** 真实行情不会用虚拟价格补洞。以界面展示的数据来源和行情时间为准。
 
-## 1.1.0 产品与验收
+更多细节：[个股市值口径](docs/market-cap.md) · [行情数据多路线评估](docs/行情数据多路线评估.md) · [真实行情运维指南](docs/东方财富真实行情接口与运维指南.md)。
 
-个股详情、Android AI 助手、记忆/上下文与 Web 下载入口见 [产品方向备忘](docs/产品方向备忘-个股详情与AI助手.md)。行情按股票补缺见 [多路线获取](docs/行情数据多路线评估.md)，构建、回放与运行边界见 [1.1.0 交付与验收](docs/1.1.0-交付与验收.md)。
+## 开发与验证
 
-## Android
-
-1.1.2 修复真实行情模拟盘历史委托的 `REAL_ORDER_INSTRUMENT_NOT_FOUND` 错误，以及 Android 委托读取失败连带阻断成交记录的问题。保留停用标的的历史订单和持仓展示，修复撤单返回失败；详见 [1.1.2 历史委托修复](docs/1.1.2-历史委托修复.md)。此次需同时升级服务端和 APK，保留 1.1.1 原发行记录。
-
-1.1.1 新增四种助手 API 协议、按接口适配的思考设置、Exa 免费/API 搜索与正文读取、80% 自动上下文压缩、逐笔确认的模拟交易授权卡、自选→全市场7天快照→个股详情三级查询及 App 空闲缓存。对话加入毛玻璃和页面过渡，修复 Android 删除会话的 415 错误。需要同步升级服务端，详见 [1.1.1 接口与搜索](docs/1.1.1-接口与搜索.md)。
-
-Android 客户端位于 `android/`，生产服务地址固定为 `https://gupiaomoniqi.org`，普通用户无需填写或切换服务器。正式 APK 随 GitHub Release 提供，应用也可从设置页检查服务器更新。
-
-构建环境：
-
-- JDK 17
-- Android SDK Platform 35
-
-```powershell
-.\android\gradlew.bat -p android :app:assembleRelease
-```
-
-## 验证
+| 目录 | 职责 |
+| --- | --- |
+| `server/` | 行情同步、模拟市场、撮合、账户和 API |
+| `web/` | Web 前端 |
+| `android/` | Kotlin / Jetpack Compose 客户端 |
+| `shared/` | Web 与服务端共用的类型和接口约定 |
 
 ```bash
 npm test
+npm run test:web
 npm run build
 ```
 
-## 说明
+Android 需要 JDK 17 和 Android SDK Platform 35。Windows 在仓库根目录执行：
 
-真实行情接口的可用性和刷新速度会受到网络环境及数据来源限制。程序会保留最后一次成功行情，不会因单次请求失败清空股票数据。
+```powershell
+.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleDebug
+```
 
-本项目仅用于学习、测试和模拟交易，不构成投资建议。
+Linux / macOS 对应命令：
+
+```bash
+sh android/gradlew -p android :app:testDebugUnitTest :app:assembleDebug
+```
+
+进一步阅读：[规则 AI 2.0 与市场状态引擎](docs/规则AI2.0与市场状态引擎.md) · [运行性能与账户恢复](docs/运行性能与账户恢复.md) · [Android 助手接口与搜索](docs/1.1.1-接口与搜索.md)。
+
+## 发布校验
+
+发布新 APK 之前，用上一版已发布的 APK 校验软件包名称、内嵌版本及签名，并确认 Android 内部版本号递增。校验工具需要 JDK 和 Android SDK Build Tools（默认 35.0.0）。
+
+```bash
+node scripts/verify-android-release.mjs --apk ./gupiaomoniqi-1.2.0.apk --reference ./gupiaomoniqi-1.1.2.apk --version-name 1.2.0 --version-code 11
+```
+
+GitHub 发版只更新源码和公开下载。现有服务端、Web 站点与 App 内更新目录需要独立部署；升级现有库前先备份，再用测试实例验证行情接口和增量数据库升级。
+
+本项目用于学习、测试和模拟交易，不构成投资建议。[许可证](LICENSE)

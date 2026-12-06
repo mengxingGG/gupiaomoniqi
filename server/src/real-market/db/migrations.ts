@@ -300,6 +300,28 @@ const REAL_MARKET_MIGRATIONS = [
     version: 5,
     sql: `ALTER TABLE real_quotes ADD COLUMN IF NOT EXISTS data_provider TEXT NOT NULL DEFAULT 'EASTMONEY';`,
   },
+  {
+    version: 6,
+    sql: `ALTER TABLE real_quotes ADD COLUMN IF NOT EXISTS source_timestamp_known BOOLEAN;`,
+  },
+  {
+    version: 7,
+    sql: `
+      CREATE TABLE IF NOT EXISTS real_market_caps (
+        instrument_id TEXT NOT NULL REFERENCES real_instruments(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('total', 'circulating')),
+        amount DOUBLE PRECISION NOT NULL CHECK (
+          amount > 0 AND amount <= 9007199254740991::float8
+        ),
+        currency TEXT NOT NULL CHECK (currency = 'CNY'),
+        provider TEXT NOT NULL CHECK (provider = 'EASTMONEY'),
+        source_updated_at TIMESTAMPTZ,
+        observed_at TIMESTAMPTZ NOT NULL,
+        CHECK (source_updated_at <= observed_at),
+        PRIMARY KEY (instrument_id, kind)
+      );
+    `,
+  },
 ] as const;
 
 export async function migrateRealDatabase(

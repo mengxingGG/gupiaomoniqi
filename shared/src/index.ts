@@ -84,6 +84,21 @@ export function maximumAffordableLots(
   return 0;
 }
 
+export interface MarketCapObservation {
+  amount: number;
+  currency: "CNY";
+  provider: "EASTMONEY";
+  /** Upstream quote timestamp accompanying this observation, when verified. */
+  sourceUpdatedAt?: string;
+  /** Capture time, independent from the selected quote source. */
+  observedAt: string;
+}
+
+export interface InstrumentMarketCap {
+  total?: MarketCapObservation;
+  circulating?: MarketCapObservation;
+}
+
 export interface Instrument {
   id: string;
   symbol: string;
@@ -96,10 +111,14 @@ export interface Instrument {
   isTradable: boolean;
   lotSize: number;
   settlementCycle: SettlementCycle;
+  /** Optional real-market detail only. Missing is not zero. */
+  marketCap?: InstrumentMarketCap;
 }
 
 export interface Quote {
   dataProvider?: "EASTMONEY" | "TENCENT" | "SINA";
+  /** False means updatedAt is a compatibility placeholder, not the provider event time. */
+  sourceTimestampKnown?: boolean;
   instrumentId: string;
   symbol: string;
   market: StockMarket;

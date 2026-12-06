@@ -112,6 +112,45 @@ class JsonCodecTest {
     }
 
     @Test
+    fun decodesVerifiedMarketCapsIndependentlyAndKeepsMissingValuesUnknown() {
+        val marketCap = JSONObject()
+            .put("total", JSONObject()
+                .put("amount", 2_375_000_000L)
+                .put("currency", "CNY")
+                .put("provider", "EASTMONEY")
+                .put("sourceUpdatedAt", "2026-12-04T07:00:00Z")
+                .put("observedAt", "2026-12-04T07:01:00Z"))
+            .put("circulating", JSONObject()
+                .put("amount", 0)
+                .put("currency", "CNY")
+                .put("provider", "EASTMONEY")
+                .put("observedAt", "2026-12-04T07:01:00Z"))
+        val stock = JSONObject(TestJson.instrument).put("market", "CN").put("marketCap", marketCap)
+        val cap = JsonCodec.instrument(stock).marketCap!!
+        val total = requireNotNull(cap.total)
+        assertEquals(2_375_000_000.0, total.amount, 0.0)
+        assertEquals("CNY", total.currency)
+        assertEquals("EASTMONEY", total.provider)
+        assertEquals("2026-12-04T07:00:00Z", total.sourceUpdatedAt)
+        assertEquals("2026-12-04T07:01:00Z", total.observedAt)
+        assertNull(cap.circulating)
+        assertNull(JsonCodec.instrument(JSONObject(TestJson.instrument)).marketCap)
+    }
+
+    @Test
+    fun decodesQuoteTimeProvenanceWithoutDerivingItFromReceipt() {
+        val updatedAt = "2026-12-04T07:00:00Z"
+        val receivedAt = "2026-12-04T07:01:00Z"
+        val json = JSONObject(TestJson.quote).put("updatedAt", updatedAt).put("receivedAt", receivedAt)
+        assertNull(JsonCodec.quote(json).sourceTimestampKnown)
+        val unknown = JsonCodec.quote(json.put("sourceTimestampKnown", false))
+        assertEquals(false, unknown.sourceTimestampKnown)
+        assertEquals(updatedAt, unknown.updatedAt)
+        assertEquals(receivedAt, unknown.receivedAt)
+        assertEquals(true, JsonCodec.quote(json.put("sourceTimestampKnown", true)).sourceTimestampKnown)
+    }
+
+    @Test
     fun `parses account portfolio and transaction shapes`() {
         val account = JsonCodec.publicAccount(JSONObject(TestJson.account))
         val portfolio = JsonCodec.portfolio(JSONObject(TestJson.portfolio))

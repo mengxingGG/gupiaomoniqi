@@ -1,6 +1,7 @@
 import type {
   Candle,
   Instrument,
+  InstrumentMarketCap,
   Quote,
   StockMarket,
 } from "@gupiaomoniqi/shared";
@@ -25,6 +26,7 @@ export interface RealQuoteRecord extends Quote {
 }
 
 export interface ProviderInstrumentSnapshot {
+  marketCap?: InstrumentMarketCap;
   instrument: RealInstrumentRecord;
   quote: RealQuoteRecord | null;
 }

@@ -66,6 +66,8 @@ import com.mengxinggg.gupiaomoniqi.ui.formatMoney
 import com.mengxinggg.gupiaomoniqi.ui.formatPercent
 import com.mengxinggg.gupiaomoniqi.ui.formatQuantity
 import com.mengxinggg.gupiaomoniqi.ui.formatQuoteMoney
+import com.mengxinggg.gupiaomoniqi.ui.formatQuoteTimestamp
+import com.mengxinggg.gupiaomoniqi.ui.quoteProviderLabel
 import com.mengxinggg.gupiaomoniqi.ui.marketLabel
 import com.mengxinggg.gupiaomoniqi.ui.theme.GainRed
 import com.mengxinggg.gupiaomoniqi.ui.theme.LossGreen
@@ -172,6 +174,11 @@ fun DetailScreen(
                     range = state.chartRange,
                     quoteCurrency = stock.quoteCurrency,
                     displayCurrency = state.displayCurrency,
+                    market = stock.market.takeIf { state.mode == UiMarketMode.REAL },
+                    previousClose = stock.previousClose,
+                    quoteUpdatedAt = stock.updatedAt.takeIf {
+                        state.mode != UiMarketMode.REAL || stock.sourceTimestampKnown == true
+                    }.orEmpty(),
                 )
             }
         }
@@ -200,13 +207,14 @@ private fun QuoteSummary(stock: StockUi, state: AppUiState) {
         "每手" to "${stock.lotSize}股",
     )
     val price = formatQuoteMoney(stock, stock.currentPrice, state.displayCurrency)
-    val updateTime = runCatching { java.time.Instant.parse(stock.updatedAt).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")) }.getOrDefault(stock.updatedAt)
+    val updateTime = formatQuoteTimestamp(stock.updatedAt)
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
         val compact = maxWidth >= 310.dp && LocalDensity.current.fontScale <= 1.15f
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.then(if (compact) Modifier.width(112.dp) else Modifier.weight(1f))) {
-                    Text(price, fontSize = if (price.length > 9) 17.sp else 26.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold,
+                    Text(price, fontSize = when { price.length > 11 -> 14.sp; price.length > 7 -> 18.sp; else -> 26.sp },
+                        lineHeight = 34.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                         color = if (stock.changePercent > 0) GainRed else if (stock.changePercent < 0) LossGreen else MaterialTheme.colorScheme.onSurface)
                     MovementText(stock.changePercent, formatPercent(stock.changePercent), style = MaterialTheme.typography.labelMedium)
                     MovementText(stock.changeAmount, formatQuoteMoney(stock, stock.changeAmount, state.displayCurrency, signed = true), style = MaterialTheme.typography.labelSmall)
@@ -220,12 +228,17 @@ private fun QuoteSummary(stock: StockUi, state: AppUiState) {
             if (!compact) entries.chunked(2).forEach { pair -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 pair.forEach { (label, value) -> QuoteStat(label, value, Modifier.weight(1f)) }
             } }
-            Text((if (state.mode == UiMarketMode.REAL) "真实行情 · 模拟交易" else "虚拟市场 · 模拟交易") + " · ${state.displayCurrency.name} · ${stock.settlementCycle} · $updateTime",
+            val modeLabel = if (state.mode == UiMarketMode.REAL) "真实行情 · 模拟交易" else "虚拟市场 · 模拟交易"
+            val virtualTime = if (state.mode == UiMarketMode.VIRTUAL) " · $updateTime" else ""
+            Text("$modeLabel · ${state.displayCurrency.name} · ${stock.settlementCycle}$virtualTime",
                 fontSize = 10.sp, lineHeight = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (state.mode == UiMarketMode.REAL && stock.dataProvider in listOf("TENCENT", "SINA")) Text(
-                "报价补缺：${if (stock.dataProvider == "TENCENT") "腾讯" else "新浪"} · 时间为来源行情时间，可能延迟",
-                fontSize = 10.sp, lineHeight = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (state.mode == UiMarketMode.REAL) {
+                val sourceTime = if (stock.sourceTimestampKnown == true) updateTime else "未知"
+                val source = quoteProviderLabel(stock.dataProvider)
+                val receipt = formatQuoteTimestamp(stock.receivedAt)
+                Text("报价来源 $source · 行情时间 $sourceTime · 服务器接收 $receipt",
+                    fontSize = 10.sp, lineHeight = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -393,6 +406,20 @@ private fun StockFacts(stock: StockUi, mode: UiMarketMode) {
             KeyValueRow("代码", stock.symbol)
             KeyValueRow("行业", stock.industry.ifBlank { "—" })
             KeyValueRow("报价币种", stock.quoteCurrency)
+            if (mode == UiMarketMode.REAL) {
+                val metrics = listOf("总市值" to stock.marketCap?.total, "流通市值" to stock.marketCap?.circulating)
+                metrics.forEach { (label, value) ->
+                    KeyValueRow(label, value?.let { "${formatCompactNumber(it.amount)} ${it.currency}" } ?: "—")
+                    if (value != null) {
+                        Text(
+                            "${quoteProviderLabel(value.provider)} · 来源时间 ${formatQuoteTimestamp(value.sourceUpdatedAt)} · 服务器观测 ${formatQuoteTimestamp(value.observedAt)}",
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             KeyValueRow("交易单位", "${stock.lotSize} 股 / 手")
             KeyValueRow("结算", stock.settlementCycle)
             KeyValueRow("模式", if (mode == UiMarketMode.REAL) "真实行情模拟盘" else "虚拟市场模拟盘")

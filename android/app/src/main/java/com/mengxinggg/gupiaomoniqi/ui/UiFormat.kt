@@ -1,5 +1,8 @@
 package com.mengxinggg.gupiaomoniqi.ui
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
@@ -65,4 +68,19 @@ internal fun marketLabel(value: String): String = when (value) {
 internal fun modeLabel(mode: UiMarketMode): String = when (mode) {
     UiMarketMode.VIRTUAL -> "虚拟市场"
     UiMarketMode.REAL -> "真实行情"
+}
+
+
+internal fun formatQuoteTimestamp(value: String?, zone: ZoneId = ZoneId.systemDefault()): String =
+    value?.takeIf(String::isNotBlank)?.let {
+        runCatching {
+            Instant.parse(it).atZone(zone).format(DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"))
+        }.getOrNull()
+    } ?: "未知"
+
+internal fun quoteProviderLabel(provider: String?): String = when (provider) {
+    "EASTMONEY" -> "东方财富"
+    "TENCENT" -> "腾讯"
+    "SINA" -> "新浪"
+    else -> "未知"
 }

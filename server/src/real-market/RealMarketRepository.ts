@@ -8,6 +8,7 @@ import type {
 } from "@gupiaomoniqi/shared";
 import { UNKNOWN_INDUSTRY } from "@gupiaomoniqi/shared";
 import type { PGlite } from "@electric-sql/pglite";
+import { getMarketCap, writeMarketCaps } from "./RealMarketCaps.js";
 import type {
   ProviderCandle,
   ProviderInstrumentSnapshot,
@@ -49,6 +50,7 @@ interface InstrumentQuoteRow {
   raw_high_price: number | null;
   raw_low_price: number | null;
   quote_source_updated_at: Date | string | null;
+  source_timestamp_known: boolean | null;
   received_at: Date | string | null;
   data_provider: RealQuoteRecord["dataProvider"];
 }
@@ -224,6 +226,10 @@ export class RealMarketRepository {
       page: filter.page,
       pageSize: filter.pageSize,
     };
+  }
+
+  getMarketCap(instrumentId: string) {
+    return getMarketCap(this.client, instrumentId);
   }
 
   getMarketItem(instrumentId: string): MarketItem | undefined {
@@ -407,16 +413,17 @@ export class RealMarketRepository {
         raw_high_price: quote.rawHighPrice,
         raw_low_price: quote.rawLowPrice,
         source_updated_at: quote.updatedAt,
+        source_timestamp_known: quote.sourceTimestampKnown ?? null,
         received_at: quote.receivedAt,
       }));
     const dailyCandles = items
       .map(({ instrument, quote }) =>
-        quote ? dailySnapshot(instrument, quote) : null,
+        quote && quote.sourceTimestampKnown !== false ? dailySnapshot(instrument, quote) : null,
       )
       .filter((candle): candle is ProviderCandle => candle !== null);
     const minuteCandles = items
       .map(({ quote }) =>
-        quote && hotInstrumentIds.has(quote.instrumentId)
+        quote && quote.sourceTimestampKnown !== false && hotInstrumentIds.has(quote.instrumentId)
           ? hotMinuteSnapshot(
               quote,
               this.#quotes.get(quote.instrumentId),
@@ -478,6 +485,10 @@ export class RealMarketRepository {
         await yieldToEventLoop();
       }
 
+      if (!supplemental && providerPage.market === "CN") {
+        await writeMarketCaps(transaction, items);
+      }
+
       for (const batch of chunked(
         quotes,
         PROVIDER_PAGE_WRITE_BATCH_SIZE,
@@ -488,14 +499,14 @@ export class RealMarketRepository {
              high_price, low_price, volume, amount, change_amount,
              change_percent, raw_current_price, raw_previous_close,
              raw_open_price, raw_high_price, raw_low_price,
-             source_updated_at, received_at, data_provider
+             source_updated_at, received_at, data_provider, source_timestamp_known
            )
            SELECT x.instrument_id, x.current_price, x.previous_close,
                   x.open_price, x.high_price, x.low_price, x.volume,
                   x.amount, x.change_amount, x.change_percent,
                   x.raw_current_price, x.raw_previous_close,
                   x.raw_open_price, x.raw_high_price, x.raw_low_price,
-                  x.source_updated_at, x.received_at, x.data_provider
+                  x.source_updated_at, x.received_at, x.data_provider, x.source_timestamp_known
              FROM jsonb_to_recordset($1::jsonb) AS x(
                instrument_id text, current_price float8,
                previous_close float8, open_price float8,
@@ -504,7 +515,7 @@ export class RealMarketRepository {
                change_percent float8, raw_current_price float8,
                raw_previous_close float8, raw_open_price float8,
                raw_high_price float8, raw_low_price float8,
-               source_updated_at timestamptz, received_at timestamptz, data_provider text
+               source_updated_at timestamptz, received_at timestamptz, data_provider text, source_timestamp_known boolean
              )
            ON CONFLICT (instrument_id) DO UPDATE SET
              current_price = excluded.current_price,
@@ -523,9 +534,18 @@ export class RealMarketRepository {
              raw_low_price = excluded.raw_low_price,
              source_updated_at = excluded.source_updated_at,
              received_at = excluded.received_at,
-             data_provider = excluded.data_provider
-           WHERE excluded.source_updated_at >=
-                 real_quotes.source_updated_at`,
+             data_provider = excluded.data_provider,
+             source_timestamp_known = excluded.source_timestamp_known
+           WHERE (
+             excluded.source_timestamp_known IS NOT FALSE AND (
+               real_quotes.source_timestamp_known IS FALSE OR
+               excluded.source_updated_at >= real_quotes.source_updated_at
+             )
+           ) OR (
+             excluded.source_timestamp_known IS FALSE AND
+             real_quotes.source_timestamp_known IS FALSE AND
+             excluded.received_at >= real_quotes.received_at
+           )`,
           [JSON.stringify(batch)],
         );
         await yieldToEventLoop();
@@ -592,10 +612,7 @@ export class RealMarketRepository {
 
       if (quote) {
         const current = this.#quotes.get(quote.instrumentId);
-        if (
-          !current ||
-          quote.updatedAt >= current.updatedAt
-        ) {
+        if (!current || shouldReplaceStoredQuote(quote, current)) {
           this.#quotes.set(
             quote.instrumentId,
             structuredClone(quote),
@@ -653,6 +670,47 @@ export class RealMarketRepository {
       await transaction.query("DELETE FROM real_candles WHERE instrument_id = $1 AND interval = $2 AND bucket_start >= $3 AND bucket_start <= $4",
         [first.instrumentId, first.interval, sorted[0]!.time, sorted.at(-1)!.time]);
       await upsertCandleRows(transaction, sorted, false, CANDLE_WRITE_BATCH_SIZE);
+    });
+  }
+
+  async replacePeriodHistory(
+    candles: ProviderCandle[],
+    interval: "MONTH" | "YEAR",
+  ): Promise<number> {
+    if (!candles.length) return 0;
+    const first = candles[0]!;
+    const keyLength = interval === "MONTH" ? 7 : 4;
+    const keys = candles.map(candle => candle.time.slice(0, keyLength));
+    if (candles.some(candle => candle.instrumentId !== first.instrumentId ||
+        candle.interval !== interval || candle.source !== first.source ||
+        !Number.isFinite(Date.parse(candle.time))) ||
+        new Set(keys).size !== candles.length) {
+      throw new Error("历史包含重复周期或无效数据");
+    }
+    const format = interval === "MONTH" ? "YYYY-MM" : "YYYY";
+    const keyExpression = "to_char(bucket_start AT TIME ZONE 'UTC', $3)";
+    // Only retire periods actually replaced. The backup never overwrites an
+    // existing primary period, including older noncanonical timestamp labels.
+    return this.client.transaction(async transaction => {
+      let incoming = candles;
+      if (first.source === "REAL_TENCENT_HISTORY") {
+        const existing = await transaction.query<{ bucket: string }>(
+          `SELECT DISTINCT ${keyExpression} AS bucket FROM real_candles
+             WHERE instrument_id = $1 AND interval = $2 AND source = 'REAL_PROVIDER_HISTORY'
+              AND ${keyExpression} = ANY($4::text[])`,
+          [first.instrumentId, interval, format, keys],
+        );
+        const primary = new Set(existing.rows.map(row => row.bucket));
+        incoming = candles.filter((_, index) => !primary.has(keys[index]!));
+      }
+      if (!incoming.length) return 0;
+      await transaction.query(
+        `DELETE FROM real_candles WHERE instrument_id = $1 AND interval = $2
+           AND ${keyExpression} = ANY($4::text[])`,
+        [first.instrumentId, interval, format, incoming.map(candle => candle.time.slice(0, keyLength))],
+      );
+      await upsertCandleRows(transaction, incoming, false, CANDLE_WRITE_BATCH_SIZE);
+      return incoming.length;
     });
   }
 
@@ -759,6 +817,7 @@ export class RealMarketRepository {
               q.raw_previous_close::float8, q.raw_open_price::float8,
               q.raw_high_price::float8, q.raw_low_price::float8,
               q.source_updated_at AS quote_source_updated_at, q.data_provider,
+              q.source_timestamp_known,
               q.received_at
          FROM real_instruments i
          LEFT JOIN real_quotes q ON q.instrument_id = i.id`,
@@ -812,6 +871,7 @@ export class RealMarketRepository {
           rawHighPrice: row.raw_high_price ?? row.current_price,
           rawLowPrice: row.raw_low_price ?? row.current_price,
           updatedAt: toIso(row.quote_source_updated_at),
+          sourceTimestampKnown: row.source_timestamp_known ?? undefined,
           receivedAt: toIso(row.received_at),
           dataProvider: row.data_provider,
         });
@@ -933,6 +993,14 @@ function compareByNumber(
   return order === "ASC" ? left - right : right - left;
 }
 
+function shouldReplaceStoredQuote(incoming: RealQuoteRecord, stored: RealQuoteRecord): boolean {
+  if (incoming.sourceTimestampKnown === false) {
+    return stored.sourceTimestampKnown === false && incoming.receivedAt >= stored.receivedAt;
+  }
+  // Legacy NULL has no provenance and keeps its migration-time ordering.
+  return stored.sourceTimestampKnown === false || incoming.updatedAt >= stored.updatedAt;
+}
+
 function dailySnapshot(
   instrument: RealInstrumentRecord,
   quote: RealQuoteRecord,
@@ -956,6 +1024,7 @@ function hotMinuteSnapshot(
   quote: RealQuoteRecord,
   previous: RealQuoteRecord | undefined,
 ): ProviderCandle {
+  if (previous?.sourceTimestampKnown === false) previous = undefined;
   const bucket = new Date(
     Math.floor(new Date(quote.updatedAt).getTime() / 60_000) * 60_000,
   ).toISOString();
@@ -1065,7 +1134,9 @@ async function upsertCandleRows(
          average_price = excluded.average_price,
          source = excluded.source,
          is_partial = excluded.is_partial,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at
+       WHERE excluded.source <> 'REAL_PROVIDER_SNAPSHOT'
+          OR real_candles.source = 'REAL_PROVIDER_SNAPSHOT'`,
       [JSON.stringify(rows)],
     );
     await yieldToEventLoop();

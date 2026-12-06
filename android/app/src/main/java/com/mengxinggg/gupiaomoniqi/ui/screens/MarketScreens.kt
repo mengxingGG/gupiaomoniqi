@@ -22,6 +22,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
@@ -29,7 +33,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mengxinggg.gupiaomoniqi.ui.AppUiState
@@ -67,7 +73,7 @@ fun MarketScreen(
         ) {
           item {
             CompactSearchField(
-                value = state.searchQuery,
+                initialValue = state.searchQuery,
                 onValueChange = onSearchChange,
             )
           }
@@ -244,9 +250,13 @@ fun MarketScreen(
 
 @Composable
 private fun CompactSearchField(
-    value: String,
+    initialValue: String,
     onValueChange: (String) -> Unit,
 ) {
+    // Keep the editor and its cursor synchronous; the debounced search only needs text.
+    var edit by remember {
+        mutableStateOf(TextFieldValue(initialValue, selection = TextRange(initialValue.length)))
+    }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -262,8 +272,12 @@ private fun CompactSearchField(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
+                value = edit,
+                onValueChange = { next ->
+                    val changed = next.text != edit.text
+                    edit = next
+                    if (changed) onValueChange(next.text)
+                },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -272,7 +286,7 @@ private fun CompactSearchField(
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 decorationBox = { innerTextField ->
                     Box(contentAlignment = Alignment.CenterStart) {
-                        if (value.isEmpty()) {
+                        if (edit.text.isEmpty()) {
                             Text(
                                 "搜索名称或代码",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -283,12 +297,15 @@ private fun CompactSearchField(
                     }
                 },
             )
-            if (value.isNotEmpty()) {
+            if (edit.text.isNotEmpty()) {
                 Text(
                     text = "清除",
                     modifier = Modifier
                         .semantics { contentDescription = "清除搜索" }
-                        .clickable(role = Role.Button) { onValueChange("") }
+                        .clickable(role = Role.Button) {
+                            edit = TextFieldValue()
+                            onValueChange("")
+                        }
                         .padding(horizontal = 4.dp, vertical = 3.dp),
                     color = MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
